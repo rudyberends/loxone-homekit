@@ -619,7 +619,7 @@ test('moodBindings reflects the active mood and selects it on On=true', async ()
   assert.deepEqual(calls, [7]);
 });
 
-test('LightControllerV2 composite plans a Moods accessory + per-lamp accessories (master excluded)', () => {
+test('LightControllerV2 composite plans a Moods accessory + per-lamp accessories (masters excluded)', () => {
   const Service = new Proxy({}, { get: (_t, name) => ({ UUID: String(name) }) });
   const platform = {
     Service,
@@ -635,10 +635,14 @@ test('LightControllerV2 composite plans a Moods accessory + per-lamp accessories
       subControls: new Map([
         ['sub-dim', { uuid: 'sub-dim', uuidAction: 'sub-dim' }],
         ['master', { uuid: 'master', uuidAction: 'master' }],
+        ['master-colour', { uuid: 'master-colour', uuidAction: 'master-colour' }],
+        ['lc1/masterColor', { uuid: 'lc1/masterColor', uuidAction: 'lc1/masterColor' }],
       ]),
+      details: { masterValue: 'master', masterColor: 'master-colour' },
     },
   };
-  const client = { item: (c) => (c.uuid === 'sub-dim' ? subDimmer : null) };
+  const masterColour = { uuid: 'master-colour', uuidAction: 'master-colour', type: 'ColorPickerV2', name: 'Master kleur', roomName: 'Woonkamer' };
+  const client = { item: (c) => (c.uuid === 'sub-dim' ? subDimmer : c.uuid.includes('olo') ? masterColour : null) };
 
   const planned = COMPOSITE_BINDERS.LightControllerV2(platform, lc, client);
 
@@ -652,6 +656,8 @@ test('LightControllerV2 composite plans a Moods accessory + per-lamp accessories
   assert.ok(lamp, 'the lamp sub-control becomes its own accessory');
   assert.equal(lamp.type, 'Dimmer');
   assert.ok(!planned.some((p) => p.uuidSource === 'master'), 'the master dimmer is excluded');
+  assert.ok(!planned.some((p) => p.uuidSource === 'master-colour'), 'the master colour is excluded (details.masterColor)');
+  assert.ok(!planned.some((p) => p.uuidSource === 'lc1/masterColor'), 'and by its uuidAction');
 
   // 'separate': one accessory per real mood instead of the grouped Moods accessory.
   platform.config.options.MoodSwitches = 'separate';

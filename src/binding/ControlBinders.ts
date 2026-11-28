@@ -321,6 +321,20 @@ export const CONTROL_BINDERS: Readonly<Record<string, ControlBinder>> = {
 // LightControllerV2 → mood switches (one grouped Moods accessory, or one accessory
 // per mood) plus one accessory per lamp sub-control (master excluded), reusing
 // the scalar binders for the lamps.
+/** Whether a LightControllerV2 sub-control is one of its masters (dimmer or colour), not a lamp. */
+function isLightControllerMaster(lc: LightControllerV2Control, uuidAction: string | undefined): boolean {
+  if (!uuidAction) {
+    return false;
+  }
+  const details = (lc.control as { details?: Record<string, unknown> }).details ?? {};
+  return (
+    uuidAction === lc.masterDimmerUuid ||
+    uuidAction === details['masterColor'] ||
+    uuidAction.endsWith('/masterValue') ||
+    uuidAction.endsWith('/masterColor')
+  );
+}
+
 const lightControllerComposite: CompositeBinder = (platform, handle, client) => {
   const lc = handle as LightControllerV2Control;
   const room = lc.roomName ?? 'Unassigned';
@@ -361,10 +375,11 @@ const lightControllerComposite: CompositeBinder = (platform, handle, client) => 
     });
   }
 
-  // Each lamp sub-control becomes its own accessory via the scalar binders (master excluded).
-  const masterUuid = lc.masterDimmerUuid;
+  // Each lamp sub-control becomes its own accessory via the scalar binders. The masters are not
+  // lamps: the master dimmer (`details.masterValue`) and the master colour (`details.masterColor`)
+  // act on every circuit at once, so they stay out, as they did before the binding engine.
   for (const sub of lc.control.subControls.values()) {
-    if (sub.uuidAction === masterUuid) {
+    if (isLightControllerMaster(lc, sub.uuidAction)) {
       continue;
     }
     const subHandle = client.item(sub);
