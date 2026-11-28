@@ -15,12 +15,14 @@ export function sanitizeName(value: string): string {
 
 /**
  * Keeps HomeKit accessory names clean, unique, and stable across the session: a
- * given control UUID always maps to the same generated name, and collisions get a
- * numeric suffix.
+ * given control UUID keeps its generated name while its Loxone name stays the same,
+ * and collisions get a numeric suffix. A control renamed in Loxone Config gets a
+ * new name (its old one is free again).
  */
 export class AccessoryNameRegistry {
   private readonly usedNames = new Set<string>();
-  private readonly accessoryNameMap = new Map<string, string>();
+  /** Per control UUID: the name it was given, and the base it was made from. */
+  private readonly accessoryNameMap = new Map<string, { base: string; name: string }>();
 
   generate(room: string, base: string, uuid?: string, isSubItem = false, prefixRoom = true): string {
     const cleanRoom = this.clean(room || 'Unknown');
@@ -47,8 +49,12 @@ export class AccessoryNameRegistry {
       return baseName;
     }
 
-    if (uuid && this.accessoryNameMap.has(uuid)) {
-      return this.accessoryNameMap.get(uuid)!;
+    const known = uuid ? this.accessoryNameMap.get(uuid) : undefined;
+    if (known && known.base === baseName) {
+      return known.name;
+    }
+    if (known) {
+      this.usedNames.delete(known.name); // renamed: its old name is free again
     }
 
     let finalName = baseName;
@@ -61,7 +67,7 @@ export class AccessoryNameRegistry {
     this.usedNames.add(finalName);
 
     if (uuid) {
-      this.accessoryNameMap.set(uuid, finalName);
+      this.accessoryNameMap.set(uuid, { base: baseName, name: finalName });
     }
 
     return finalName;

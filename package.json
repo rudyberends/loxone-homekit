@@ -35,13 +35,13 @@
     "semantic-release": "semantic-release"
   },
   "dependencies": {
-    "loxone-ts-client": "^0.4.0",
+    "loxone-ts-client": "^0.5.0",
     "ws": "^8.19.0"
   },
   "peerDependencies": {
-    "hap-nodejs": ">=0.11.0",
     "@homebridge/camera-utils": "^2.2.0",
-    "@roamhq/wrtc": "^0.10.0"
+    "@roamhq/wrtc": "^0.10.0",
+    "hap-nodejs": ">=0.11.0"
   },
   "peerDependenciesMeta": {
     "hap-nodejs": {
@@ -55,6 +55,8 @@
     }
   },
   "devDependencies": {
+    "@homebridge/camera-utils": "^2.2.0",
+    "@roamhq/wrtc": "^0.10.0",
     "@types/node": "^22.10.0",
     "@types/ws": "^8.18.1",
     "@typescript-eslint/eslint-plugin": "^5.0.0",
@@ -63,9 +65,7 @@
     "hap-nodejs": "^0.11.2",
     "rimraf": "^3.0.2",
     "semantic-release": "^25.0.9",
-    "typescript": "^5.7.0",
-    "@homebridge/camera-utils": "^2.2.0",
-    "@roamhq/wrtc": "^0.10.0"
+    "typescript": "^5.7.0"
   },
   "release": {
     "branches": [

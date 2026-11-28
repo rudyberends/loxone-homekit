@@ -23,6 +23,11 @@ test('AccessoryNameRegistry sanitizes names and keeps duplicates unique', () => 
   assert.equal(registry.generate('Woonkamer', 'Woonkamer Spots', 'b-2', false, false), 'Spots');
   // A control named exactly after its room keeps its name (e.g. the room controller).
   assert.equal(registry.generate('Woonkamer', 'Woonkamer', 'b-3', false, false), 'Woonkamer');
+
+  // Renamed in Loxone Config (a reloaded structure): the control gets the new name, the old is free.
+  assert.equal(registry.generate('Woonkamer', 'D03 Smartactor', 'r-1'), 'Woonkamer D03 Smartactor');
+  assert.equal(registry.generate('Woonkamer', 'Trimless spots', 'r-1'), 'Woonkamer Trimless spots');
+  assert.equal(registry.generate('Woonkamer', 'D03 Smartactor', 'r-2'), 'Woonkamer D03 Smartactor');
 });
 
 test('sanitizeName strips HAP-invalid characters so names start/end with a letter or number', () => {
