@@ -1,0 +1,72 @@
+{
+  "name": "loxone-homekit",
+  "version": "0.0.0-development",
+  "description": "Exposes a Loxone Miniserver to HomeKit: the Loxone ⇄ HAP binding core behind homebridge-loxone-proxy, usable by any host that runs hap-nodejs.",
+  "license": "Apache-2.0",
+  "author": "Rudy Berends",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rudyberends/loxone-homekit.git"
+  },
+  "bugs": {
+    "url": "https://github.com/rudyberends/loxone-homekit/issues"
+  },
+  "keywords": [
+    "Loxone",
+    "HomeKit",
+    "hap-nodejs",
+    "homebridge"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "lint": "eslint \"src/**/*.ts\" --max-warnings=0",
+    "build": "rimraf ./dist && tsc",
+    "test": "npm run build && node --test test/*.test.js",
+    "prepublishOnly": "npm run lint && npm test",
+    "semantic-release": "semantic-release"
+  },
+  "dependencies": {
+    "loxone-ts-client": "^0.4.0",
+    "ws": "^8.19.0"
+  },
+  "peerDependencies": {
+    "hap-nodejs": "^0.11.0 || ^1.0.0",
+    "@homebridge/camera-utils": "^2.2.0",
+    "@roamhq/wrtc": "^0.10.0"
+  },
+  "peerDependenciesMeta": {
+    "@homebridge/camera-utils": {
+      "optional": true
+    },
+    "@roamhq/wrtc": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.18.1",
+    "@typescript-eslint/eslint-plugin": "^5.0.0",
+    "@typescript-eslint/parser": "^5.0.0",
+    "eslint": "^8.0.1",
+    "hap-nodejs": "^0.11.2",
+    "rimraf": "^3.0.2",
+    "semantic-release": "^25.0.9",
+    "typescript": "^5.7.0",
+    "@homebridge/camera-utils": "^2.2.0",
+    "@roamhq/wrtc": "^0.10.0"
+  },
+  "release": {
+    "branches": [
+      "main"
+    ]
+  }
+}

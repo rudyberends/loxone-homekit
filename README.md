@@ -1,0 +1,53 @@
+# loxone-homekit
+
+Exposes a Loxone Miniserver to HomeKit. This is the Loxone ⇄ HAP core behind
+[homebridge-loxone-proxy](https://github.com/rudyberends/homebridge-loxone-proxy), usable
+by any host that runs [hap-nodejs](https://github.com/homebridge/HAP-NodeJS): Homebridge,
+or a process that publishes its own HAP bridge.
+
+It connects with [`loxone-ts-client`](https://www.npmjs.com/package/loxone-ts-client),
+reads the Structure File, and maps every supported control to a HomeKit accessory with
+realtime two-way updates. The mapped control types are listed in the
+[homebridge-loxone-proxy README](https://github.com/rudyberends/homebridge-loxone-proxy#mapped-items).
+
+## Use
+
+```ts
+import * as hap from 'hap-nodejs';
+import { LoxoneHomeKit, type HomeKitHost } from 'loxone-homekit';
+
+const host: HomeKitHost = {
+  hap,                       // the host's HAP instance
+  log,                       // debug / info / warn / error
+  config: { host: '192.168.1.77', username: 'homekit', password: '…', rooms: { Woonkamer: { bridge: true } } },
+  storagePath: '/var/lib/my-host',
+  accessories,               // the main bridge's accessories: all / create / register / unregister / hapAccessory
+  onShutdown: (listener) => process.once('SIGTERM', listener),
+};
+
+const homekit = new LoxoneHomeKit(host);
+await homekit.start();       // after the host restored its cached accessories
+// …
+await homekit.stop();
+```
+
+The config takes the same options as homebridge-loxone-proxy (`config.schema.json` there):
+the Miniserver connection, `Exclusions`, `rooms` (per room `excluded` or `bridge` for one HAP
+bridge per room), aliases, and the HKSV options.
+
+## Dependencies
+
+| Package | Kind | Why |
+| --- | --- | --- |
+| `hap-nodejs` | peer (`^0.11` or `^1`) | Types only; the HAP instance comes from the host. |
+| `loxone-ts-client`, `ws` | dependency | Miniserver connection; intercom talkback signalling. |
+| `@homebridge/camera-utils` | optional peer | Intercom video (brings ffmpeg); loaded when a camera streams. |
+| `@roamhq/wrtc` | optional peer | Intercom two-way audio; loaded when talkback starts. |
+
+## Architecture
+
+See [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## License
+
+Apache-2.0
