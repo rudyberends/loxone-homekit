@@ -85,6 +85,11 @@ test('overview: exposed accessories, the controls left out and why, and the room
     ],
   );
   assert.equal(main.length, 3, 'all on the main bridge');
+  assert.deepEqual(
+    overview.accessories.map((a) => a.name),
+    ['Woonkamer Lamp', 'Keuken Stekker', 'Alles uit'],
+    'room names in front on the main bridge, except for a central room',
+  );
 });
 
 test('overview: rooms on their own bridge by default, central rooms and opted-out rooms on the main one', () => {
