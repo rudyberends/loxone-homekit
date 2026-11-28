@@ -1,6 +1,6 @@
 # loxone-homekit
 
-Exposes a Loxone Miniserver to HomeKit. This is the Loxone ⇄ HAP core behind
+Exposes a Loxone system to HomeKit. This is the Loxone ⇄ HAP core behind
 [homebridge-loxone-proxy](https://github.com/rudyberends/homebridge-loxone-proxy), usable
 by any host that runs [hap-nodejs](https://github.com/homebridge/HAP-NodeJS): Homebridge,
 or a process that publishes its own HAP bridge.
