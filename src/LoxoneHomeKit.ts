@@ -1,6 +1,7 @@
 import { AccessoryNameRegistry } from './AccessoryNameRegistry';
 import { LoxoneBindingCoordinator } from './binding/LoxoneBindingCoordinator';
 import type { Hap, HomeKitHost, HostLogger, LoxoneHomeKitConfig } from './HomeKitHost';
+import type { HomeKitOverview } from './HomeKitOverview';
 
 /**
  * The Loxone ⇄ HomeKit core: connects to the Miniserver via loxone-ts-client (the
@@ -35,6 +36,11 @@ export class LoxoneHomeKit {
   /** Releases the Miniserver connection (websocket, keep-alive timers) and the room bridges. */
   stop(): Promise<void> {
     return this.bindingCoordinator.stop();
+  }
+
+  /** What HomeKit gets, per the last rebuild: rooms, accessories, left-out controls and room bridges. */
+  overview(): HomeKitOverview {
+    return this.bindingCoordinator.overview();
   }
 
   /** Clean + unique + HAP-safe + UUID-stable name builder. */

@@ -1,0 +1,127 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const hap = require('hap-nodejs');
+
+const { LoxoneHomeKit } = require('../dist');
+
+/** A Loxone Switch as loxone-ts-client hands it out, enough for the switch binder. */
+function makeSwitch(uuid, name, roomName) {
+  return {
+    uuid,
+    name,
+    type: 'Switch',
+    roomName,
+    isOn: false,
+    control: { details: {}, categoryIcon: '', defaultIcon: '' },
+    onState: (_state, listener, options) => {
+      if (options?.emitCurrent) listener();
+      return () => undefined;
+    },
+    set: () => Promise.resolve(),
+  };
+}
+
+/** The core on a host with an in-memory main bridge, wired to a fake Miniserver (no network). */
+function makeCore(config, items, rooms) {
+  const main = [];
+  const host = {
+    hap,
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+    config: { host: 'ms', username: 'u', password: 'p', ...config },
+    storagePath: require('node:os').tmpdir(),
+    accessories: {
+      all: () => main,
+      create: (name, uuid) => Object.assign(new hap.Accessory(name, uuid), { context: {} }),
+      register: (acc) => main.push(acc),
+      unregister: (acc) => main.splice(main.indexOf(acc), 1),
+      hapAccessory: (acc) => acc,
+    },
+    onShutdown() {},
+  };
+  const core = new LoxoneHomeKit(host);
+  const coordinator = core.bindingCoordinator;
+  coordinator.client = { items: () => items, rooms, structure: {} };
+  coordinator.publisher.finalize = () => undefined; // no mDNS from a test
+  coordinator.rebuild(true);
+  return { core, main };
+}
+
+const ROOMS = [
+  { name: 'Woonkamer', typeName: 'room' },
+  { name: 'Keuken', typeName: 'room' },
+  { name: 'Centraal', typeName: 'central' },
+];
+
+const ITEMS = [
+  makeSwitch('u-lamp', 'Lamp', 'Woonkamer'),
+  makeSwitch('u-plug', 'Stekker', 'Keuken'),
+  makeSwitch('u-all', 'Alles uit', 'Centraal'),
+  makeSwitch('u-hidden', 'Verborgen', 'Woonkamer'),
+  { uuid: 'u-tracker', name: 'Logboek', type: 'Tracker', roomName: 'Keuken' },
+];
+
+test('overview: exposed accessories, the controls left out and why, and the rooms', () => {
+  const { core, main } = makeCore({ excludedControls: ['u-hidden'] }, ITEMS, ROOMS);
+  const overview = core.overview();
+  assert.equal(overview.connected, true);
+  assert.deepEqual(overview.rooms, [
+    { name: 'Woonkamer', central: false },
+    { name: 'Keuken', central: false },
+    { name: 'Centraal', central: true },
+  ]);
+  assert.deepEqual(
+    overview.accessories.map((a) => [a.control, a.room, a.bridge]),
+    [
+      ['u-lamp', 'Woonkamer', null],
+      ['u-plug', 'Keuken', null],
+      ['u-all', 'Centraal', null],
+    ],
+  );
+  assert.deepEqual(
+    overview.skipped.map((s) => [s.control, s.reason]),
+    [
+      ['u-hidden', 'control'],
+      ['u-tracker', 'unsupported'],
+    ],
+  );
+  assert.equal(main.length, 3, 'all on the main bridge');
+});
+
+test('overview: rooms on their own bridge by default, central rooms and opted-out rooms on the main one', () => {
+  const { core, main } = makeCore(
+    { roomBridgesByDefault: true, rooms: { Keuken: { bridge: false } }, Exclusions: 'Tracker' },
+    ITEMS,
+    ROOMS,
+  );
+  const overview = core.overview();
+  assert.deepEqual(
+    overview.accessories.map((a) => [a.control, a.bridge]),
+    [
+      ['u-lamp', 'Woonkamer'],
+      ['u-plug', null],
+      ['u-all', null],
+      ['u-hidden', 'Woonkamer'],
+    ],
+  );
+  assert.deepEqual(
+    overview.skipped.map((s) => [s.control, s.reason]),
+    [['u-tracker', 'type']],
+  );
+  assert.deepEqual(
+    main.map((a) => a.displayName).sort(),
+    overview.accessories.filter((a) => a.bridge === null).map((a) => a.name).sort(),
+  );
+  assert.deepEqual(
+    overview.bridges.map((b) => [b.room, b.accessories, b.published]),
+    [['Woonkamer', 2, false]],
+  );
+});
+
+test('overview: an excluded room is left out with its reason', () => {
+  const { core } = makeCore({ rooms: { Keuken: { excluded: true } } }, ITEMS, ROOMS);
+  const skipped = core.overview().skipped.map((s) => [s.control, s.reason]);
+  assert.deepEqual(skipped, [
+    ['u-plug', 'room'],
+    ['u-tracker', 'room'],
+  ]);
+});

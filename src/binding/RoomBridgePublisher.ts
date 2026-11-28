@@ -3,6 +3,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Accessory, Bridge } from 'hap-nodejs';
 import type { HomeKitAccessory } from '../HomeKitHost';
+import type { RoomBridgeInfo } from '../HomeKitOverview';
 import type { LoxoneHomeKit } from '../LoxoneHomeKit';
 import { sanitizeName } from '../AccessoryNameRegistry';
 
@@ -31,12 +32,14 @@ const FORBIDDEN_PINS = new Set([
  * paired once in the Home app, and all its accessories land in the room you pick.
  *
  * Identity is derived deterministically from the room name (stable MAC-like
- * username + pincode), so pairings survive restarts; HAP persists them by
+ * username + pincode), so pairings survive restarts. A host that sets
+ * `roomBridgeSecret` mixes it in, so the setup codes cannot be worked out from
+ * the room names; HAP persists them by
  * username in the host's storage. Ports are left to HAP (a free port, re-
  * advertised via mDNS), so they need not be stable.
  */
 export class RoomBridgePublisher {
-  private readonly bridges = new Map<string, RoomBridge>();
+  private readonly byRoom = new Map<string, RoomBridge>();
   private readonly accessoryRoom = new Map<string, string>(); // accessory UUID -> room key
   private readonly tracked = new Map<string, HomeKitAccessory>(); // accessory UUID -> accessory (room-bridge only)
 
@@ -85,16 +88,29 @@ export class RoomBridgePublisher {
     }
   }
 
+  /** Every room bridge: whether it is published and paired, its setup code and QR payload. */
+  bridges(): RoomBridgeInfo[] {
+    return [...this.byRoom.entries()].map(([room, entry]) => ({
+      room,
+      published: entry.published,
+      paired: Boolean(entry.published && entry.bridge._accessoryInfo?.paired()),
+      pincode: entry.pincode ?? null,
+      setupUri: entry.setupURI ?? null,
+      accessories: entry.members.size,
+    }));
+  }
+
   /** Publishes every bridge that has members but isn't live yet. Call after each rebuild. */
   finalize(): void {
     let publishedAny = false;
-    for (const [room, entry] of this.bridges) {
+    for (const [room, entry] of this.byRoom) {
       if (entry.published || entry.members.size === 0) {
         continue;
       }
-      const pincode = pincodeForRoom(room);
+      const secret = this.secret();
+      const pincode = pincodeForRoom(room, secret);
       entry.bridge.publish({
-        username: macForRoom(room),
+        username: macForRoom(room, secret),
         pincode,
         category: this.platform.hap.Categories.BRIDGE,
       });
@@ -118,7 +134,7 @@ export class RoomBridgePublisher {
   /** Writes the per-room pairing codes to a manifest the custom config UI can read. */
   private writeManifest(): void {
     try {
-      const bridges = [...this.bridges.entries()]
+      const bridges = [...this.byRoom.entries()]
         .filter(([, entry]) => entry.published && entry.pincode)
         .map(([room, entry]) => ({ room, pincode: entry.pincode, setupURI: entry.setupURI }));
       const path = join(this.platform.host.storagePath, ROOM_BRIDGE_MANIFEST);
@@ -130,17 +146,23 @@ export class RoomBridgePublisher {
 
   /** Unpublishes all room bridges (host shutdown). */
   async dispose(): Promise<void> {
-    for (const entry of this.bridges.values()) {
+    for (const entry of this.byRoom.values()) {
       if (entry.published) {
         await entry.bridge.unpublish().catch(() => undefined);
       }
     }
-    this.bridges.clear();
+    this.byRoom.clear();
     this.accessoryRoom.clear();
   }
 
+  /** The host's secret for the room bridges' identities, if it set one. */
+  private secret(): string {
+    const value = this.platform.config.roomBridgeSecret;
+    return typeof value === 'string' ? value : '';
+  }
+
   private ensureBridge(key: string): RoomBridge {
-    let entry = this.bridges.get(key);
+    let entry = this.byRoom.get(key);
     if (!entry) {
       const uuid = this.platform.hap.uuid.generate(`loxone:room-bridge:${key}`);
       // Name the bridge after the room itself ("Woonkamer"), not "Loxone Woonkamer" —
@@ -152,7 +174,7 @@ export class RoomBridgePublisher {
         .setCharacteristic(this.platform.Characteristic.Model, 'Room Bridge')
         .setCharacteristic(this.platform.Characteristic.Name, name);
       entry = { bridge, members: new Set(), published: false };
-      this.bridges.set(key, entry);
+      this.byRoom.set(key, entry);
     }
     return entry;
   }
@@ -160,7 +182,7 @@ export class RoomBridgePublisher {
   private detach(uuid: string, key: string): void {
     this.accessoryRoom.delete(uuid);
     this.tracked.delete(uuid);
-    const entry = this.bridges.get(key);
+    const entry = this.byRoom.get(key);
     if (!entry) {
       return;
     }
@@ -181,17 +203,17 @@ export class RoomBridgePublisher {
   }
 }
 
-/** Stable, locally-administered MAC-like username derived from the room name. */
-function macForRoom(room: string): string {
-  const digest = createHash('md5').update(`loxone-room-bridge:${room}`).digest();
+/** Stable, locally-administered MAC-like username derived from the room name (and the host's secret). */
+function macForRoom(room: string, secret: string): string {
+  const digest = createHash('md5').update(secret ? `loxone-room-bridge:${secret}:${room}` : `loxone-room-bridge:${room}`).digest();
   const bytes = [...digest.subarray(0, 6)];
   bytes[0] = (bytes[0] & 0xfe) | 0x02; // locally administered (bit 1), unicast (bit 0 clear)
   return bytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
 }
 
-/** Stable, valid `XXX-XX-XXX` setup code derived from the room name. */
-function pincodeForRoom(room: string): string {
-  const digest = createHash('md5').update(`loxone-room-pin:${room}`).digest();
+/** Stable, valid `XXX-XX-XXX` setup code derived from the room name (and the host's secret). */
+function pincodeForRoom(room: string, secret: string): string {
+  const digest = createHash('md5').update(secret ? `loxone-room-pin:${secret}:${room}` : `loxone-room-pin:${room}`).digest();
   let digits = '';
   for (let i = 0; digits.length < 8; i++) {
     digits += (digest[i % digest.length] % 10).toString();

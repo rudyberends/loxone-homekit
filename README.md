@@ -33,7 +33,20 @@ await homekit.stop();
 
 The config takes the same options as homebridge-loxone-proxy (`config.schema.json` there):
 the Miniserver connection, `Exclusions`, `rooms` (per room `excluded` or `bridge` for one HAP
-bridge per room), aliases, and the HKSV options.
+bridge per room), aliases, and the HKSV options. Besides those:
+
+| Option | Meaning |
+| --- | --- |
+| `roomBridgesByDefault` | Every room without a `bridge` setting gets its own HAP bridge. Pair each bridge once and put it in its room: its accessories follow. Central rooms stay on the main bridge. |
+| `roomBridgeSecret` | Mixed into the room bridges' usernames and setup codes, so they cannot be worked out from the room names. Keep it: a new secret means new bridges to pair. |
+| `excludedControls` | Loxone control UUIDs to leave out one by one. |
+
+## Overview
+
+`homekit.overview()` tells a host's UI what HomeKit gets, as of the last rebuild: the rooms, every
+accessory (name, type, room, which bridge), the controls left out and why (`type`, `room`,
+`control`, `unsupported`, `unclassified`), and per room bridge its setup code, QR payload
+(`X-HM://…`) and whether it is paired.
 
 ## Dependencies
 

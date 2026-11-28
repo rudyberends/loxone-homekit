@@ -4,6 +4,8 @@ export type RoomFilterType = 'inclusion' | 'exclusion';
 
 export interface NormalizedLoxoneConfig {
   excludedTypes: string[];
+  /** Loxone control UUIDs left out of HomeKit one by one. */
+  excludedControls: string[];
   roomFilter: {
     type: RoomFilterType;
     rooms: string[];
@@ -20,6 +22,9 @@ export interface LoxoneConnectionConfig {
 export function normalizeLoxoneConfig(config: LoxoneHomeKitConfig): NormalizedLoxoneConfig {
   return {
     excludedTypes: parseList(config.Exclusions),
+    excludedControls: Array.isArray(config.excludedControls)
+      ? config.excludedControls.filter((uuid: unknown): uuid is string => typeof uuid === 'string')
+      : [],
     roomFilter: {
       type: config.roomfilter?.type === 'inclusion' ? 'inclusion' : 'exclusion',
       rooms: parseList(config.roomfilter?.list).map(room => room.toLowerCase()),

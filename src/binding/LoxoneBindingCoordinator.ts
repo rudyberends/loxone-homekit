@@ -6,6 +6,7 @@ import {
   type LoxoneClientOptions,
 } from 'loxone-ts-client';
 import type { HomeKitAccessory } from '../HomeKitHost';
+import type { ExposedAccessory, HomeKitOverview, SkippedControl, SkipReason } from '../HomeKitOverview';
 import type { LoxoneHomeKit } from '../LoxoneHomeKit';
 import { sanitizeName } from '../AccessoryNameRegistry';
 import {
@@ -34,6 +35,9 @@ export class LoxoneBindingCoordinator {
   private readonly disposers = new Map<string, () => void>();
   /** Control types without a HomeKit mapping, logged once each (avoids per-rebuild spam). */
   private readonly loggedUnsupported = new Set<string>();
+  /** What the last rebuild exposed and left out (for the host's UI). */
+  private exposed: ExposedAccessory[] = [];
+  private skipped: SkippedControl[] = [];
   /** Publishes per-room HAP bridges for rooms configured with `bridge: true`; other rooms use the main bridge. */
   private readonly publisher = new RoomBridgePublisher(this.platform);
 
@@ -47,6 +51,18 @@ export class LoxoneBindingCoordinator {
   /** Miniserver temperature display unit (0 = Celsius, 1 = Fahrenheit), for the thermostat binding. */
   get temperatureUnit(): number {
     return Number(this.client?.structure?.msInfo?.tempUnit) || 0;
+  }
+
+  /** What HomeKit gets, per the last rebuild: rooms, accessories, left-out controls and room bridges. */
+  overview(): HomeKitOverview {
+    const rooms = (this.client?.rooms ?? []).map((room) => ({ name: room.name, central: room.typeName === 'central' }));
+    return {
+      connected: Boolean(this.client?.structure),
+      rooms,
+      accessories: [...this.exposed],
+      skipped: [...this.skipped],
+      bridges: this.publisher.bridges(),
+    };
   }
 
   /**
@@ -130,20 +146,38 @@ export class LoxoneBindingCoordinator {
       const filter = normalizeLoxoneConfig(this.platform.config);
       const seen = new Set<string>();
       let incomplete = false;
+      const exposed: ExposedAccessory[] = [];
+      const skipped: SkippedControl[] = [];
+      const skip = (handle: ControlHandle, reason: SkipReason) =>
+        skipped.push({ control: handle.uuid, name: handle.name, type: handle.type, room: handle.roomName ?? 'Unassigned', reason });
 
       for (const handle of client.items()) {
-        if (this.isFiltered(handle, filter)) {
+        const filtered = this.filteredBy(handle, filter);
+        if (filtered) {
+          skip(handle, filtered);
           continue;
         }
         // Isolate each control: one binder throwing must not abort the whole rebuild.
         try {
-          for (const planned of this.plan(handle, client)) {
+          const plan = this.plan(handle, client);
+          if (plan.length === 0) {
+            skip(handle, CONTROL_BINDERS[handle.type] || COMPOSITE_BINDERS[handle.type] ? 'unclassified' : 'unsupported');
+          }
+          for (const planned of plan) {
             const accessoryUuid = this.platform.hap.uuid.generate(planned.uuidSource);
             seen.add(accessoryUuid);
 
             const accessory = this.reconcile(accessoryUuid, planned);
             this.disposers.get(accessoryUuid)?.();
             this.disposers.set(accessoryUuid, this.applyBindings(accessory, planned));
+            exposed.push({
+              id: accessoryUuid,
+              control: handle.uuid,
+              name: accessory.displayName,
+              type: planned.type,
+              room: planned.room,
+              bridge: this.usesBridge(planned.room) ? planned.room : null,
+            });
           }
         } catch (error) {
           incomplete = true;
@@ -163,6 +197,8 @@ export class LoxoneBindingCoordinator {
 
       // Publish any room bridge that gained its first accessory this round (no-op in single-bridge mode).
       this.publisher?.finalize();
+      this.exposed = exposed;
+      this.skipped = skipped;
     } finally {
       this.rebuilding = false;
     }
@@ -189,20 +225,26 @@ export class LoxoneBindingCoordinator {
     return [{ uuidSource: handle.uuid, type: handle.type, name: handle.name, room: handle.roomName ?? 'Unassigned', services }];
   }
 
-  /** Honours type Exclusions plus the per-room `rooms` config (legacy roomfilter as fallback). */
-  private isFiltered(handle: ControlHandle, filter: NormalizedLoxoneConfig): boolean {
+  /**
+   * Why a control is left out, if it is: a single control (`excludedControls`), its type
+   * (Exclusions) or its room (the per-room `rooms` config, legacy roomfilter as fallback).
+   */
+  private filteredBy(handle: ControlHandle, filter: NormalizedLoxoneConfig): SkipReason | null {
+    if (filter.excludedControls.includes(handle.uuid)) {
+      return 'control';
+    }
     if (filter.excludedTypes.includes(handle.type)) {
-      return true;
+      return 'type';
     }
     const rooms = this.roomSettings();
     if (Object.keys(rooms).length > 0) {
       // Per-room model: a room is hidden only when explicitly not exposed.
-      return rooms[handle.roomName ?? 'Unassigned']?.excluded === true;
+      return rooms[handle.roomName ?? 'Unassigned']?.excluded === true ? 'room' : null;
     }
     // Legacy fallback: the old global roomfilter list + mode.
     const room = (handle.roomName ?? '').toLowerCase();
     const roomMatched = filter.roomFilter.rooms.includes(room);
-    return filter.roomFilter.type === 'exclusion' ? roomMatched : !roomMatched;
+    return (filter.roomFilter.type === 'exclusion' ? roomMatched : !roomMatched) ? 'room' : null;
   }
 
   /** Per-room settings map from config (`{ "Woonkamer": { bridge: true }, "Garage": { excluded: true } }`). */
@@ -213,10 +255,14 @@ export class LoxoneBindingCoordinator {
       : {};
   }
 
-  /** Whether a room should get its own HAP bridge (vs. the host's main bridge). */
+  /**
+   * Whether a room should get its own HAP bridge (vs. the host's main bridge): as set per room,
+   * else `roomBridgesByDefault`.
+   */
   private usesBridge(room: string): boolean {
     // Loxone "central" rooms hold whole-house functions, not a real room — always main bridge.
-    return this.roomSettings()[room]?.bridge === true && !this.isCentralRoom(room);
+    const wanted = this.roomSettings()[room]?.bridge ?? this.platform.config.roomBridgesByDefault === true;
+    return wanted && !this.isCentralRoom(room);
   }
 
   /** A Loxone "central" room (typeName 'central') groups whole-house functions, not a physical room. */

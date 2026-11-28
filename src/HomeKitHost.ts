@@ -26,6 +26,16 @@ export interface LoxoneHomeKitConfig {
   username?: string;
   password?: string;
   TLS?: boolean;
+  /** Type names left out of HomeKit, comma-separated (`"Pushbutton, InfoOnlyAnalog"`). */
+  Exclusions?: string;
+  /** Per room: left out (`excluded`), or on its own HAP bridge (`bridge`). */
+  rooms?: Record<string, { excluded?: boolean; bridge?: boolean }>;
+  /** Rooms without a `bridge` setting get their own HAP bridge (default: the main bridge). */
+  roomBridgesByDefault?: boolean;
+  /** Mixed into the room bridges' usernames and setup codes, so they cannot be derived from room names. */
+  roomBridgeSecret?: string;
+  /** Loxone control UUIDs left out of HomeKit one by one. */
+  excludedControls?: string[];
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [key: string]: any;
 }

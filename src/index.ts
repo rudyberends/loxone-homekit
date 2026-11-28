@@ -14,6 +14,7 @@ export type {
   HostLogger,
   LoxoneHomeKitConfig,
 } from './HomeKitHost';
+export type { ExposedAccessory, HomeKitOverview, RoomBridgeInfo, SkippedControl, SkipReason } from './HomeKitOverview';
 export { normalizeLoxoneConfig, validateLoxoneConnectionConfig } from './LoxoneConfig';
 export type { LoxoneConnectionConfig, NormalizedLoxoneConfig, RoomFilterType } from './LoxoneConfig';
 /** The file (in the host's storage path) listing each room bridge's pairing code. */
