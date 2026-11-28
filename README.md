@@ -39,7 +39,7 @@ bridge per room), aliases, and the HKSV options.
 
 | Package | Kind | Why |
 | --- | --- | --- |
-| `hap-nodejs` | peer (`^0.11` or `^1`) | Types only; the HAP instance comes from the host. |
+| `hap-nodejs` | optional peer (`>=0.11`) | Types only; the HAP instance comes from the host (Homebridge 2's `@homebridge/hap-nodejs` works too). |
 | `loxone-ts-client`, `ws` | dependency | Miniserver connection; intercom talkback signalling. |
 | `@homebridge/camera-utils` | optional peer | Intercom video (brings ffmpeg); loaded when a camera streams. |
 | `@roamhq/wrtc` | optional peer | Intercom two-way audio; loaded when talkback starts. |

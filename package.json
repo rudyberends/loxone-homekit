@@ -39,11 +39,14 @@
     "ws": "^8.19.0"
   },
   "peerDependencies": {
-    "hap-nodejs": "^0.11.0 || ^1.0.0",
+    "hap-nodejs": ">=0.11.0",
     "@homebridge/camera-utils": "^2.2.0",
     "@roamhq/wrtc": "^0.10.0"
   },
   "peerDependenciesMeta": {
+    "hap-nodejs": {
+      "optional": true
+    },
     "@homebridge/camera-utils": {
       "optional": true
     },
