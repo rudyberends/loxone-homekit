@@ -130,3 +130,28 @@ test('overview: an excluded room is left out with its reason', () => {
     ['u-tracker', 'room'],
   ]);
 });
+
+test('overview: one accessory of a control that gives several is left out on its own, by its source', () => {
+  const { COMPOSITE_BINDERS, CONTROL_BINDERS } = require('../dist/binding/ControlBinders');
+  // A stand-in for a lighting controller: one control, a lamp accessory per circuit.
+  COMPOSITE_BINDERS.TwoLamps = (platform, handle) =>
+    ['a', 'b'].map((id) => {
+      const lamp = makeSwitch(`${handle.uuid}/${id}`, `Lamp ${id}`, handle.roomName);
+      return { uuidSource: lamp.uuid, type: 'Switch', name: lamp.name, room: handle.roomName, services: CONTROL_BINDERS.Switch(platform, lamp) };
+    });
+  try {
+    const lc = { uuid: 'u-lc', name: 'Licht', type: 'TwoLamps', roomName: 'Woonkamer' };
+    const { core } = makeCore({ excludedControls: ['u-lc/b'], roomBridgesByDefault: false }, [lc], ROOMS);
+    const overview = core.overview();
+    assert.deepEqual(
+      overview.accessories.map((a) => [a.control, a.source]),
+      [['u-lc', 'u-lc/a']],
+    );
+    assert.deepEqual(
+      overview.skipped.map((s) => [s.control, s.name, s.room, s.reason]),
+      [['u-lc/b', 'Lamp b', 'Woonkamer', 'control']],
+    );
+  } finally {
+    delete COMPOSITE_BINDERS.TwoLamps;
+  }
+});

@@ -164,6 +164,12 @@ export class LoxoneBindingCoordinator {
             skip(handle, CONTROL_BINDERS[handle.type] || COMPOSITE_BINDERS[handle.type] ? 'unclassified' : 'unsupported');
           }
           for (const planned of plan) {
+            // One accessory of a control that gives several (a lamp of a lighting controller, a mood)
+            // can be left out on its own, by the uuid it is built from.
+            if (planned.uuidSource !== handle.uuid && filter.excludedControls.includes(planned.uuidSource)) {
+              skipped.push({ control: planned.uuidSource, name: planned.name, type: planned.type, room: planned.room, reason: 'control' });
+              continue;
+            }
             const accessoryUuid = this.platform.hap.uuid.generate(planned.uuidSource);
             seen.add(accessoryUuid);
 
@@ -173,6 +179,7 @@ export class LoxoneBindingCoordinator {
             exposed.push({
               id: accessoryUuid,
               control: handle.uuid,
+              source: planned.uuidSource,
               name: accessory.displayName,
               type: planned.type,
               room: planned.room,

@@ -17,6 +17,11 @@ export interface ExposedAccessory {
   id: string;
   /** The top-level Loxone control it comes from (one control can give several accessories, e.g. moods). */
   control: string;
+  /**
+   * What leaves out just this accessory in `excludedControls`: the Loxone uuid it is built from (a lamp
+   * of a lighting controller, a mood), or the control's own uuid when the control gives one accessory.
+   */
+  source: string;
   /** The name HomeKit shows. */
   name: string;
   /** The Loxone control type (`Switch`, `Jalousie`, `IRoomControllerV2`…). */
@@ -29,6 +34,7 @@ export interface ExposedAccessory {
 export type SkipReason = 'type' | 'room' | 'control' | 'unsupported' | 'unclassified';
 
 export interface SkippedControl {
+  /** The control left out, or, for one accessory of a control left out on its own, its `source`. */
   control: string;
   name: string;
   type: string;

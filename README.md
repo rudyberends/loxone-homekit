@@ -39,7 +39,7 @@ bridge per room), aliases, and the HKSV options. Besides those:
 | --- | --- |
 | `roomBridgesByDefault` | Every room without a `bridge` setting gets its own HAP bridge. Pair each bridge once and put it in its room: its accessories follow. Central rooms stay on the main bridge. |
 | `roomBridgeSecret` | Mixed into the room bridges' usernames and setup codes, so they cannot be worked out from the room names. Keep it: a new secret means new bridges to pair. |
-| `excludedControls` | Loxone control UUIDs to leave out one by one. |
+| `excludedControls` | Loxone control UUIDs to leave out one by one; an accessory's `source` leaves out just that accessory (one lamp of a lighting controller, one mood). |
 
 ## Overview
 
