@@ -34,10 +34,6 @@ export interface IntercomSettings {
   readonly recordAudio: boolean;
   /** The ffmpeg to run, when not the one @homebridge/camera-utils brings. */
   readonly ffmpegPath?: string;
-  /** A snapshot-motion event also rings the doorbell. */
-  readonly motionTriggersDoorbell: boolean;
-  /** No longer used: motion is told by comparing pictures, not their sizes. Kept so existing configs stay valid. */
-  readonly jpegHeaderSize: number;
 }
 
 /** Reads the intercom's settings from the plugin config. */
@@ -51,7 +47,5 @@ export function intercomSettings(config: LoxoneHomeKitConfig): IntercomSettings 
     twoWayAudioOutputArgs: advanced.TwoWayAudioOutputArgs || undefined,
     recordAudio: Boolean(advanced.RecordingAudio),
     ffmpegPath: advanced.FfmpegPath || undefined,
-    motionTriggersDoorbell: Boolean(advanced.MotionTriggersDoorbell),
-    jpegHeaderSize: advanced.JpegHeaderSize ?? 623,
   };
 }

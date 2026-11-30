@@ -4,8 +4,7 @@ import type { HomeKitAccessory } from '../../HomeKitHost';
 
 /**
  * The accessory's Doorbell service, its primary one (HomeKit shows a video doorbell
- * only then). `ring()` is a single press: called on the intercom's `bell` state, and
- * by snapshot motion where that is configured to ring.
+ * only then). `ring()` is a single press: called when the intercom's bell starts to ring.
  */
 export class Doorbell {
   readonly service: Service;
@@ -21,9 +20,8 @@ export class Doorbell {
     this.service.getCharacteristic(Characteristic.ProgrammableSwitchEvent).onGet(() => null);
   }
 
-  /** @param cause what rang it, for the log (`the bell`, `motion`). */
-  ring(cause: string): void {
-    this.context.log.info(`[${this.accessory.displayName}] The doorbell rings (${cause}).`);
+  ring(): void {
+    this.context.log.info(`[${this.accessory.displayName}] The doorbell rings.`);
     const event = this.context.hap.Characteristic.ProgrammableSwitchEvent;
     this.service.updateCharacteristic(event, event.SINGLE_PRESS);
   }

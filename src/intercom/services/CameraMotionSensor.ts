@@ -4,12 +4,6 @@ import type { IntercomContext } from '../IntercomContext';
 import { FfmpegProcess, ffmpegPath } from '../media/Ffmpeg';
 import type { MjpegSource } from '../media/MjpegSource';
 
-/** Motion as a camera without a motion sensor of its own can tell it: from its pictures. */
-export interface MotionEvents {
-  /** Motion began. */
-  onMotion?: () => void;
-}
-
 /** The pictures are compared as a small grey grid: a cell is the mean of a few hundred pixels, so sensor noise averages out. */
 const GRID_WIDTH = 64;
 const GRID_HEIGHT = 36;
@@ -77,7 +71,6 @@ export class CameraMotionSensor {
     private readonly context: IntercomContext,
     private readonly accessory: HomeKitAccessory,
     private readonly source: MjpegSource,
-    private readonly events: MotionEvents = {},
   ) {
     this.label = `[${accessory.displayName}]`;
     const { Service, Characteristic } = context.hap;
@@ -219,11 +212,6 @@ export class CameraMotionSensor {
       this.context.log.info(`${this.label} Motion detected`);
       this.detected = true;
       this.service.updateCharacteristic(this.context.hap.Characteristic.MotionDetected, true);
-      try {
-        this.events.onMotion?.();
-      } catch (error) {
-        this.context.log.warn(`${this.label} Motion handler failed: ${(error as Error).message}`);
-      }
     }
     if (this.resetTimer) {
       clearTimeout(this.resetTimer);

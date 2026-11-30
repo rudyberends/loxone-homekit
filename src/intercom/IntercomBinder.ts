@@ -65,7 +65,7 @@ function bindIntercom(
       handle.onState('bell', () => {
         const now = Boolean(handle.bell);
         if (now && !ringing) {
-          doorbell.ring('the bell');
+          doorbell.ring();
         }
         ringing = now;
       }, { emitCurrent: false }),
@@ -182,11 +182,7 @@ class IntercomCameras {
       ?? (snapshotMotion ? accessory.getService(MotionSensor) ?? accessory.addService(MotionSensor) : undefined);
 
     const camera = new CameraService(this.context, accessory, source, { doorbell: doorbell.service, motion: motionService });
-    const motion = snapshotMotion
-      ? new CameraMotionSensor(this.context, accessory, camera.video, {
-        onMotion: () => settings.motionTriggersDoorbell && doorbell.ring('motion, as configured'),
-      })
-      : undefined;
+    const motion = snapshotMotion ? new CameraMotionSensor(this.context, accessory, camera.video) : undefined;
     this.cameras.set(accessory.UUID, { accessory, camera, motion });
   }
 
