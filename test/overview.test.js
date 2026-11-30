@@ -22,7 +22,7 @@ function makeSwitch(uuid, name, roomName) {
 }
 
 /** The core on a host with an in-memory main bridge, wired to a fake Miniserver (no network). */
-function makeCore(config, items, rooms) {
+function makeCore(config, items, rooms, { settled = true } = {}) {
   const main = [];
   const host = {
     hap,
@@ -42,7 +42,9 @@ function makeCore(config, items, rooms) {
   const coordinator = core.bindingCoordinator;
   coordinator.client = { items: () => items, rooms, structure: {} };
   coordinator.publisher.finalize = () => undefined; // no mDNS from a test
-  coordinator.rebuild(true);
+  if (settled) {
+    coordinator.rebuild(true); // as after the Miniserver's states have settled
+  }
   return { core, main };
 }
 
@@ -191,4 +193,34 @@ test('a room bridge goes live only once the states are in, so it has its moods f
   coordinator.rebuild(true);
   assert.deepEqual(published, [['Woonkamer: 2']]);
   assert.ok(core.overview().accessories.some((accessory) => accessory.name === 'Moods' && accessory.bridge === 'Woonkamer'));
+});
+
+test('ready() resolves when the states are in, not when the controls are bound', async () => {
+  const { core } = makeCore({}, [makeSwitch('u-lamp', 'Lamp', 'Woonkamer')], ROOMS, { settled: false });
+  const coordinator = core.bindingCoordinator;
+  let ready = false;
+  void core.ready().then(() => (ready = true));
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+  coordinator.rebuild(false); // the first bind, before the states
+  await tick();
+  assert.equal(ready, false);
+
+  coordinator.rebuild(true); // the states have settled
+  await tick();
+  assert.equal(ready, true);
+});
+
+test('ready() does not keep a host waiting when there is nothing to wait for', async () => {
+  // A configuration that cannot connect: start() gives up at once, and ready() with it.
+  const { core } = makeCore({}, [], ROOMS);
+  const invalid = new LoxoneHomeKit({ ...core.host, config: {} });
+  await invalid.start();
+  await invalid.ready();
+
+  // A stop before the states came.
+  const stopped = makeCore({}, [], ROOMS, { settled: false }).core;
+  stopped.bindingCoordinator.client = undefined;
+  await stopped.stop();
+  await stopped.ready();
 });

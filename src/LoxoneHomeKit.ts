@@ -42,6 +42,22 @@ export class LoxoneHomeKit {
     return this.bindingCoordinator.start();
   }
 
+  /**
+   * Resolves once the accessories are complete. `start()` returns as soon as the controls are
+   * bound, but some accessories exist only by a state the Miniserver sends a moment later (a
+   * lighting controller's moods). A host that builds its accessories anew at every start (it
+   * keeps no cache of them) waits for this before it publishes its main bridge: published
+   * earlier, the bridge lacks those accessories, HomeKit takes them for removed, and they come
+   * back without their room. The room bridges go live at this same moment.
+   *
+   * It resolves when the states are in, after half a minute if they never are, and also when
+   * there is nothing to wait for (no connection, `stop()`); it never rejects. A host that
+   * restores its accessories from a cache, as Homebridge does, has no need of it.
+   */
+  ready(): Promise<void> {
+    return this.bindingCoordinator.ready;
+  }
+
   /** Releases the Miniserver connection (websocket, keep-alive timers) and the room bridges. */
   stop(): Promise<void> {
     return this.bindingCoordinator.stop();

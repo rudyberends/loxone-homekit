@@ -27,9 +27,18 @@ const host: HomeKitHost = {
 
 const homekit = new LoxoneHomeKit(host);
 await homekit.start();       // after the host restored its cached accessories
+await homekit.ready();       // a host without such a cache: publish the main bridge after this
 // …
 await homekit.stop();
 ```
+
+`start()` returns once the controls are bound. Some accessories exist only by a state the
+Miniserver sends a moment later (the moods of a lighting controller); `ready()` resolves when
+those are there too (or after half a minute, or when there is no connection), and never rejects.
+A host that builds its accessories anew at every start publishes its main bridge after it, or
+HomeKit sees those accessories missing, removes them, and puts them back without their room.
+The room bridges go live at that same moment. Homebridge restores its accessories from a cache
+and has no need of it.
 
 The config takes the same options as homebridge-loxone-proxy (`config.schema.json` there):
 the Miniserver connection, `Exclusions`, `rooms` (per room `excluded` or `bridge` for one HAP

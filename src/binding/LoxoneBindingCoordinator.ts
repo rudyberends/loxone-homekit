@@ -41,6 +41,13 @@ export class LoxoneBindingCoordinator {
   private exposed: ExposedAccessory[] = [];
   private skipped: SkippedControl[] = [];
   private publishFallback?: NodeJS.Timeout;
+  private settle!: () => void;
+  /**
+   * Resolves when the accessories are complete: the Miniserver's states are in (or did not
+   * come within half a minute), which is also when the room bridges go live. It resolves as
+   * well when there is nothing to wait for (no connection, a stop), and never rejects.
+   */
+  readonly ready = new Promise<void>((resolve) => (this.settle = resolve));
   /** Publishes per-room HAP bridges for rooms configured with `bridge: true`; other rooms use the main bridge. */
   private readonly publisher = new RoomBridgePublisher(this.platform);
 
@@ -85,6 +92,7 @@ export class LoxoneBindingCoordinator {
     const errors = validateLoxoneConnectionConfig(this.platform.config as LoxoneConnectionConfig);
     if (errors.length > 0) {
       this.platform.log.error(`[BindingEngine] Invalid Loxone configuration: ${errors.join(', ')}`);
+      this.settle();
       return;
     }
 
@@ -95,6 +103,7 @@ export class LoxoneBindingCoordinator {
 
     if (!(await this.connectWithRetry(client))) {
       this.platform.log.error('[BindingEngine] Could not connect to the Miniserver; no accessories available this run');
+      this.settle();
       return;
     }
     this.rebuild(false);
@@ -110,10 +119,12 @@ export class LoxoneBindingCoordinator {
       this.publishFallback = undefined;
     }
     this.publisher?.finalize();
+    this.settle();
   }
 
   /** Releases the connection and all engine subscriptions (host shutdown). */
   async stop(): Promise<void> {
+    this.settle();
     if (this.publishFallback) {
       clearTimeout(this.publishFallback);
       this.publishFallback = undefined;
