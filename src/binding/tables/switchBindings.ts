@@ -40,7 +40,8 @@ export function lockBindings(reverse: boolean): BindingTable<SwitchControl> {
       get: toHomeKit,
       set: (sw, value) => {
         const target = Number(value);
-        const on = reverse ? target !== 0 : target === 0;
+        // SECURED (1) is the switch on, as it is read; `reverse` flips both.
+        const on = reverse ? target === 0 : target !== 0;
         return sw.set(on);
       },
       subscribeTo: 'active',

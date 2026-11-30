@@ -81,11 +81,11 @@ test('lockBindings maps HomeKit lock states to Loxone on/off (0=UNSECURED, 1=SEC
   assert.equal(current.get({ isOn: false }), 0, 'switch off = UNSECURED');
   assert.equal(current.set, undefined, 'current state is read-only');
 
-  // Command: UNSECURED(0) -> on, SECURED(1) -> off (matches the legacy Switch item).
+  // Command: as it is read. SECURED(1) -> on, UNSECURED(0) -> off: locking in Home ends on "locked".
   const { handle, setCalls } = makeSwitch();
   await target.set(handle, 0);
   await target.set(handle, 1);
-  assert.deepEqual(setCalls, [true, false]);
+  assert.deepEqual(setCalls, [false, true]);
 });
 
 test('lockBindings reversal flips both the reported state and the command', async () => {
@@ -96,9 +96,9 @@ test('lockBindings reversal flips both the reported state and the command', asyn
   assert.equal(target.get({ isOn: false }), 1, 'reversed: switch off = SECURED');
 
   const { handle, setCalls } = makeSwitch();
-  await target.set(handle, 0); // UNSECURED -> off
-  await target.set(handle, 1); // SECURED -> on
-  assert.deepEqual(setCalls, [false, true]);
+  await target.set(handle, 0); // UNSECURED -> on
+  await target.set(handle, 1); // SECURED -> off
+  assert.deepEqual(setCalls, [true, false]);
 });
 
 test('resolveSwitchService picks the HomeKit kind from declared metadata', () => {
