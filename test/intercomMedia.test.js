@@ -247,8 +247,8 @@ test('wrong credentials are reported, not taken for a camera', async () => {
   const log = { ...silentLog, warn: (message) => warnings.push(message) };
   const source = new MjpegSource({ log, label: '[t]', location: { url: camera.url, auth: '' }, ffmpeg: () => 'ffmpeg' });
   try {
-    await assert.rejects(source.fresh(1000, 600), /No picture/);
-    assert.match(warnings[0], /HTTP 401 \(check the intercom user\)/);
+    await assert.rejects(source.fresh(1000, 4500), /No picture/);
+    assert.match(warnings[0], /HTTP 401 \(check the intercom user\)/, 'warned once it keeps failing');
   } finally {
     source.dispose();
     await camera.close();

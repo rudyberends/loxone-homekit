@@ -29,8 +29,11 @@ export interface MjpegSourceOptions {
 }
 
 const LINGER_MS = 3000;
-const STALL_MS = 8_000;
-const RETRY_MS = [500, 1000, 2000, 5000, 10_000, 30_000];
+/** The camera gets this long to answer and send its first picture. */
+const CONNECT_MS = 8_000;
+/** A stream that ran and then sends nothing for this long has stalled (an intercom does that now and then). */
+const STALL_MS = 2_500;
+const RETRY_MS = [200, 1000, 2000, 5000, 10_000, 30_000];
 
 /**
  * The one connection to an intercom's camera. Everything that needs pictures (a live
@@ -241,7 +244,7 @@ export class MjpegSource {
       onEnd((error as Error).message);
       return;
     }
-    request.setTimeout(STALL_MS, () => request.destroy(new Error('no answer')));
+    request.setTimeout(CONNECT_MS, () => request.destroy(new Error('no answer')));
     request.once('error', (error) => onEnd(error.message));
     this.request = request;
   }
@@ -324,10 +327,11 @@ export class MjpegSource {
         return;
       }
       const last = this.recentTimes[this.recentTimes.length - 1] ?? 0;
-      if (performance.now() - Math.max(last, since) > STALL_MS) {
-        this.retry('no pictures arrive');
+      const silent = performance.now() - Math.max(last, since);
+      if (silent > (last > since ? STALL_MS : CONNECT_MS)) {
+        this.retry(last > since ? 'it stalled' : 'no pictures arrive');
       }
-    }, 2000);
+    }, 500);
     this.stallTimer.unref();
   }
 
@@ -338,7 +342,8 @@ export class MjpegSource {
     }
     const delay = RETRY_MS[Math.min(this.failures, RETRY_MS.length - 1)];
     this.failures++;
-    const log = this.failures === 1 || this.failures % 20 === 0 ? this.log.warn : this.log.debug;
+    // A stream that stalls and is back at once is routine; one that stays away is worth a warning.
+    const log = this.failures === 3 || this.failures % 20 === 0 ? this.log.warn : this.log.debug;
     log.call(this.log, `${this.label} Video stream lost (${reason}); reconnecting in ${delay / 1000} s.`);
     this.announced = false;
     this.recentTimes = [];
