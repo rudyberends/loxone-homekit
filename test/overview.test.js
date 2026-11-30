@@ -225,6 +225,36 @@ test('ready() does not keep a host waiting when there is nothing to wait for', a
   await stopped.ready();
 });
 
+/** The hap accessories on a room's bridge (the publisher's internals, for inspection). */
+function onBridge(core, room) {
+  return core.bindingCoordinator.publisher.byRoom.get(room)?.bridge.bridgedAccessories ?? [];
+}
+
+test('a control that moves between rooms moves with its bridge, and stays the accessory that is bound', () => {
+  const lamp = makeSwitch('u-lamp', 'Lamp', 'Woonkamer');
+  const config = { rooms: { Woonkamer: { bridge: true }, Keuken: { bridge: true } } };
+  const { core, main } = makeCore(config, [lamp, makeSwitch('u-plug', 'Stekker', 'Keuken')], ROOMS);
+  const coordinator = core.bindingCoordinator;
+  const uuid = hap.uuid.generate('u-lamp');
+  const first = coordinator.publisher.get(uuid);
+  assert.ok(onBridge(core, 'Woonkamer').includes(first));
+
+  // Moved to another room with a bridge of its own, in Loxone Config.
+  lamp.roomName = 'Keuken';
+  coordinator.rebuild(true);
+  coordinator.rebuild(true); // and the rebuild after that (a reconnect)
+  assert.equal(coordinator.publisher.get(uuid), first, 'still the same accessory');
+  assert.deepEqual(onBridge(core, 'Keuken').filter((accessory) => accessory.UUID === uuid), [first]);
+  assert.equal(onBridge(core, 'Woonkamer').some((accessory) => accessory.UUID === uuid), false);
+
+  // Moved on to a room without a bridge of its own: on the main bridge, and off the room's.
+  lamp.roomName = 'Garage';
+  coordinator.rebuild(true);
+  assert.equal(coordinator.publisher.get(uuid), undefined);
+  assert.equal(onBridge(core, 'Keuken').some((accessory) => accessory.UUID === uuid), false);
+  assert.equal(main.filter((accessory) => accessory.UUID === uuid).length, 1);
+});
+
 test('moods that are not known yet are not taken for gone', () => {
   const controller = {
     uuid: 'u-lc', name: 'Verlichting', type: 'LightControllerV2', roomName: 'Woonkamer',

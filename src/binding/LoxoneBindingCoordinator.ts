@@ -427,6 +427,11 @@ export class LoxoneBindingCoordinator {
       return { accessory: this.store.create(displayName, id), isNew: true };
     }
 
+    // The room lost its own bridge (or the control moved to a room without one): off that bridge.
+    const bridged = this.publisher.get(id);
+    if (bridged) {
+      this.publisher.unregister(bridged);
+    }
     const existing = this.store.all().find((acc) => acc.UUID === id);
     if (existing) {
       // Converge cached accessories on the freshly sanitized name (older entries

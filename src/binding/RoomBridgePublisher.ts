@@ -53,11 +53,12 @@ export class RoomBridgePublisher {
   /** Attaches an accessory to its room bridge (moving it if its room changed). Idempotent. */
   register(accessory: HomeKitAccessory, room: string): void {
     const key = (room || 'Unassigned').trim() || 'Unassigned';
-    this.tracked.set(accessory.UUID, accessory);
     const previous = this.accessoryRoom.get(accessory.UUID);
     if (previous && previous !== key) {
       this.detach(accessory.UUID, previous);
     }
+    // After the detach, which forgets the accessory: it moves, it does not go.
+    this.tracked.set(accessory.UUID, accessory);
     const entry = this.ensureBridge(key);
     if (entry.members.has(accessory.UUID)) {
       return;
