@@ -43,6 +43,13 @@ import { smokeAlarmBindings } from './tables/smokeAlarmBindings';
 import { thermostatBindings } from './tables/thermostatBindings';
 import type { HomeKitAccessory } from '../HomeKitHost';
 
+/**
+ * Undoes a binding. `removed` is set when the accessory goes for good (pruned, or
+ * the host stopping), not when it is about to be bound again: what lives as long
+ * as the accessory (the intercom camera) stops only then.
+ */
+export type Disposer = (removed?: boolean) => void;
+
 /** One HomeKit service to (build and) bind on a control's accessory. */
 export interface ServiceBinding {
   kind: WithUUID<typeof Service>;
@@ -76,7 +83,7 @@ export interface PlannedAccessory {
    * Imperative setup beyond the declarative services — e.g. the intercom
    * camera/HKSV controller. Runs after the services are built; returns a disposer.
    */
-  bindAccessory?: (accessory: HomeKitAccessory) => () => void;
+  bindAccessory?: (accessory: HomeKitAccessory) => Disposer;
   /**
    * Whether to remove services not in this plan (default true). Set false for
    * accessories that add services outside the plan (cameras), or the camera

@@ -27,7 +27,9 @@ export class IntercomBinder {
    * Binds an Intercom/IntercomV2 onto its accessory: a Doorbell (rung by the `bell`
    * state), the door-release sub-controls as switches, and the camera + HKSV
    * controller: made once per accessory, then pointed at the stream the typed
-   * handle gives now, its `securedDetails()` (V1) or `address` (V2). Returns a disposer.
+   * handle gives now, its `securedDetails()` (V1) or `address` (V2). Returns a
+   * disposer; with `removed` set (the accessory is gone, or the host stops) it
+   * stops the camera too.
    *
    * NOTE: the camera/HKSV path cannot be unit/CI-verified — verify against a real
    * intercom in a running Homebridge.
@@ -37,7 +39,7 @@ export class IntercomBinder {
     control: IntercomControl | IntercomV2Control,
     client: LoxoneClient,
     isV2: boolean,
-  ): () => void {
+  ): (removed?: boolean) => void {
     return bindIntercom(this.context, this.cameras, accessory, control, client, isV2);
   }
 }
@@ -49,7 +51,7 @@ function bindIntercom(
   control: IntercomControl | IntercomV2Control,
   client: LoxoneClient,
   isV2: boolean,
-): () => void {
+): (removed?: boolean) => void {
   const disposers: Array<() => void> = [];
   const handle = control as IntercomLike;
 
@@ -104,9 +106,12 @@ function bindIntercom(
       });
   }
 
-  return () => {
+  return (removed) => {
     bound = false;
     disposers.forEach((dispose) => dispose());
+    if (removed) {
+      cameras.release(accessory);
+    }
   };
 }
 
@@ -133,9 +138,15 @@ function bindDoorReleaseSwitch(context: IntercomContext, accessory: HomeKitAcces
   return () => undefined;
 }
 
+interface ShownCamera {
+  accessory: HomeKitAccessory;
+  camera: CameraService;
+  motion?: CameraMotionSensor;
+}
+
 /** The camera on each intercom accessory: made once, pointed at the current source on each binding. */
 class IntercomCameras {
-  private readonly cameras = new Map<string, { accessory: HomeKitAccessory; camera: CameraService }>();
+  private readonly cameras = new Map<string, ShownCamera>();
 
   constructor(private readonly context: IntercomContext) {}
 
@@ -156,16 +167,31 @@ class IntercomCameras {
       }
       return;
     }
+    // A new accessory for the same control (moved to or from a room bridge): the old one's camera goes.
+    if (existing) {
+      this.release(existing.accessory);
+    }
 
     const camera = new CameraService(this.context, accessory, source);
-    this.cameras.set(accessory.UUID, { accessory, camera });
-    if (snapshotMotion) {
-      // eslint-disable-next-line no-new -- registers its own polling + characteristics on the accessory
-      new CameraMotionSensor(this.context, accessory, camera, doorbell);
+    const motion = snapshotMotion ? new CameraMotionSensor(this.context, accessory, camera, doorbell) : undefined;
+    this.cameras.set(accessory.UUID, { accessory, camera, motion });
+    if (motion) {
       this.context.log.info(`[${accessory.displayName}] Camera + snapshot motion configured.`);
     } else {
       this.context.log.info(`[${accessory.displayName}] Camera configured: ${source.streamUrl}`);
     }
+  }
+
+  /** Stops the accessory's camera and snapshot motion: streams, recordings, prebuffer and polling. */
+  release(accessory: HomeKitAccessory): void {
+    const shown = this.cameras.get(accessory.UUID);
+    if (shown?.accessory !== accessory) {
+      return;
+    }
+    this.cameras.delete(accessory.UUID);
+    shown.motion?.dispose();
+    shown.camera.dispose();
+    this.context.log.debug(`[${accessory.displayName}] Camera stopped.`);
   }
 }
 

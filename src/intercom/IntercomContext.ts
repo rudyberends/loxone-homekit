@@ -11,8 +11,6 @@ export interface IntercomContext {
   readonly settings: IntercomSettings;
   /** The active Miniserver communication token (IntercomV2 talkback authenticates with it). */
   communicationToken(): string | undefined;
-  /** Calls `listener` once when the host shuts down. */
-  onShutdown(listener: () => void): void;
 }
 
 /** The plugin settings the intercom reads (see config.schema.json). */

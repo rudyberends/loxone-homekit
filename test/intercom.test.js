@@ -16,7 +16,6 @@ function context(config = {}) {
     log: silentLog,
     settings: intercomSettings(config),
     communicationToken: () => undefined,
-    onShutdown: () => undefined,
   };
 }
 
@@ -124,4 +123,53 @@ test('an IntercomV2 that gets a new address keeps its camera and streams from th
   binder.bind(accessory, rebound.control, rebound.client, true);
   assert.equal(accessory.activeCameraController, controller);
   assert.equal(cameraDelegate(accessory).streamUrl, 'http://192.0.2.30/mjpg/video.mjpg');
+});
+
+test('a removed intercom stops its camera and snapshot motion; a re-bound one keeps them', () => {
+  // HKSV on and no native motion: the camera gets a recording delegate and snapshot motion.
+  const binder = new IntercomBinder(context({ enableHKSV: true }));
+  const uuid = hap.uuid.generate('aaaa-0001');
+  const accessory = new hap.Accessory('Voordeur', uuid);
+  const first = intercomV2([]);
+
+  // Everything below runs in one tick, so the motion poller (a 0 ms timer) never fetches a snapshot.
+  const disposeFirst = binder.bind(accessory, first.control, first.client, true);
+  const { motion } = binder.cameras.cameras.get(uuid);
+  const delegate = cameraDelegate(accessory);
+  assert.ok(motion, 'snapshot motion is on');
+  assert.ok(delegate.recordingDelegate, 'HKSV is on');
+
+  // Re-bound (a rebuild): the camera and its motion run on.
+  disposeFirst();
+  const second = intercomV2([]);
+  const disposeSecond = binder.bind(accessory, second.control, second.client, true);
+  assert.equal(binder.cameras.cameras.get(uuid).motion, motion);
+  assert.equal(motion.shuttingDown, false);
+
+  // Removed (pruned, or the host stopping): all of it stops.
+  disposeSecond(true);
+  assert.equal(binder.cameras.cameras.has(uuid), false);
+  assert.equal(motion.shuttingDown, true);
+  assert.equal(motion.loopTimer, undefined, 'no poll left scheduled');
+  assert.equal(delegate.isShuttingDown, true);
+  assert.equal(delegate.recordingDelegate.shuttingDown, true);
+});
+
+test('an intercom accessory made anew (moved to a room bridge) stops the old one\'s camera', () => {
+  const binder = new IntercomBinder(context({ enableHKSV: true }));
+  const uuid = hap.uuid.generate('aaaa-0001');
+  const onMain = new hap.Accessory('Voordeur', uuid);
+  const first = intercomV2([]);
+  const disposeFirst = binder.bind(onMain, first.control, first.client, true);
+  const old = binder.cameras.cameras.get(uuid);
+
+  disposeFirst();
+  const onRoomBridge = new hap.Accessory('Voordeur', uuid);
+  const second = intercomV2([]);
+  const disposeSecond = binder.bind(onRoomBridge, second.control, second.client, true);
+
+  assert.equal(old.motion.shuttingDown, true, 'the old accessory\'s motion stopped');
+  assert.equal(cameraDelegate(onMain).isShuttingDown, true, 'the old accessory\'s camera stopped');
+  assert.equal(binder.cameras.cameras.get(uuid).accessory, onRoomBridge);
+  disposeSecond(true);
 });

@@ -34,7 +34,6 @@ export class LoxoneHomeKit {
       log: host.log,
       settings: intercomSettings(host.config),
       communicationToken: () => this.bindingCoordinator.token,
-      onShutdown: (listener) => host.onShutdown(listener),
     });
   }
 

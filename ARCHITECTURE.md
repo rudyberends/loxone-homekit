@@ -54,6 +54,7 @@ The rules, checked by `test/boundaries.test.js`:
 - The rest of the package imports from `intercom/index.ts` only. The core holds one `IntercomBinder` (`LoxoneHomeKit.intercom`) and builds its `IntercomContext`.
 - The intercom imports from the rest of the package only `HomeKitHost` (types) and `AccessoryNameRegistry`. It never sees `LoxoneHomeKit`, the binding coordinator or the binding tables.
 - The intercom's Loxone side goes through `loxone-ts-client`'s typed handles (`securedDetails()`, `address`, sub-controls), like any binder.
+- Subscriptions live as long as a binding; the camera lives as long as the accessory. A rebuild re-binds and points the existing camera at the current stream (its controller stays, or HomeKit would lose the HKSV settings); the camera stops when the coordinator disposes the binding with `removed` (the accessory is pruned, or the host stops).
 
 Keeping the context narrow is what makes the intercom movable: should it ever need a package of its own, it moves as is.
 

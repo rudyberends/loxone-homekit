@@ -149,29 +149,30 @@ export class RecordingDelegate implements CameraRecordingDelegate {
     this.streamUrl = streamUrl;
     this.base64auth = base64auth;
     this.cameraName = cameraName;
+  }
 
-    context.onShutdown(() => {
-      this.shuttingDown = true;
-      this.log.info(`[${this.cameraName}] Shutting down recording delegate`, this.streamUrl);
-      // Abort all active streams
-      this.streamAbortControllers.forEach(controller => controller.abort());
-      this.streamAbortControllers.clear();
-      this.closedStreams.clear();
-      // Kill all FFmpeg processes
-      this.activeFFmpegProcesses.forEach(proc => {
-        if (!proc.killed) {
-          proc.kill('SIGTERM');
-        }
-      });
-      this.activeFFmpegProcesses.clear();
-      // Kill prebuffer process
-      if (this.preBufferSession?.process && !this.preBufferSession.process.killed) {
-        this.preBufferSession.process.kill('SIGKILL');
-      }
-      if (this.preBufferSession?.server) {
-        this.preBufferSession.server.close();
+  /** Ends every recording and the prebuffer for good (the accessory is gone, or the host stops). */
+  dispose(): void {
+    this.shuttingDown = true;
+    this.log.info(`[${this.cameraName}] Shutting down recording delegate`, this.streamUrl);
+    // Abort all active streams
+    this.streamAbortControllers.forEach(controller => controller.abort());
+    this.streamAbortControllers.clear();
+    this.closedStreams.clear();
+    // Kill all FFmpeg processes
+    this.activeFFmpegProcesses.forEach(proc => {
+      if (!proc.killed) {
+        proc.kill('SIGTERM');
       }
     });
+    this.activeFFmpegProcesses.clear();
+    // Kill prebuffer process
+    if (this.preBufferSession?.process && !this.preBufferSession.process.killed) {
+      this.preBufferSession.process.kill('SIGKILL');
+    }
+    if (this.preBufferSession?.server) {
+      this.preBufferSession.server.close();
+    }
   }
 
   updateRecordingActive(active: boolean): Promise<void> {

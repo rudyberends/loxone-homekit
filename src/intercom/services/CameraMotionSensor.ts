@@ -40,19 +40,20 @@ export class CameraMotionSensor {
 
     this.setupService();
     this.startPolling();
+  }
 
-    context.onShutdown(() => {
-      this.shuttingDown = true;
-      if (this.loopTimer) {
-        clearTimeout(this.loopTimer);
-        this.loopTimer = undefined;
-      }
-      if (this.resetTimer) {
-        clearTimeout(this.resetTimer);
-        this.resetTimer = undefined;
-      }
-      this.context.log.debug(`[${this.accessory.displayName}] Motion detection stopped (shutdown)`);
-    });
+  /** Stops polling for good (the accessory is gone, or the host stops). */
+  public dispose(): void {
+    this.shuttingDown = true;
+    if (this.loopTimer) {
+      clearTimeout(this.loopTimer);
+      this.loopTimer = undefined;
+    }
+    if (this.resetTimer) {
+      clearTimeout(this.resetTimer);
+      this.resetTimer = undefined;
+    }
+    this.context.log.debug(`[${this.accessory.displayName}] Motion detection stopped`);
   }
 
   public setupService(): void {

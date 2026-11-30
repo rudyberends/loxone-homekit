@@ -68,6 +68,11 @@ export class CameraService {
     this.accessory.configureController(this.streamingDelegate.controller);
   }
 
+  /** Ends the camera's streams, talkback and recordings for good. */
+  public dispose(): void {
+    this.streamingDelegate.dispose();
+  }
+
   /**
    * Retrieves a JPEG snapshot from the streaming delegate.
    * Used by HomeKit and snapshot-based motion detection.

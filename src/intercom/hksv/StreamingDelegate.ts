@@ -154,15 +154,6 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       this.context.log.info(`[${this.cameraName}] HKSV is Disabled for this configuration.`);
     }
 
-    // Handle shutdown
-    context.onShutdown(() => {
-      this.isShuttingDown = true;
-      this.context.log.debug(`[${this.cameraName}] Streaming delegate is shutting down`);
-      Object.keys(this.ongoingSessions).forEach((sessionId) => this.stopStream(sessionId));
-      Object.values(this.pendingSessions).forEach((session) => session.returnAudioSplitter?.close());
-      this.pendingSessions = {};
-    });
-
 
     const resolutions: Resolution[] = [
       [320, 180, 30],
@@ -268,6 +259,16 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     this.cachedSnapshot = null;
     this.cachedAt = 0;
     this.recordingDelegate?.updateSource(source.streamUrl, source.auth);
+  }
+
+  /** Ends every stream, talkback and recording for good (the accessory is gone, or the host stops). */
+  dispose(): void {
+    this.isShuttingDown = true;
+    this.context.log.debug(`[${this.cameraName}] Streaming delegate is shutting down`);
+    Object.keys(this.ongoingSessions).forEach((sessionId) => this.stopStream(sessionId));
+    Object.values(this.pendingSessions).forEach((session) => session.returnAudioSplitter?.close());
+    this.pendingSessions = {};
+    this.recordingDelegate?.dispose();
   }
 
   stopStream(sessionId: string): void {

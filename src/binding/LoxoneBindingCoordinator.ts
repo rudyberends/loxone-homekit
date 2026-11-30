@@ -15,7 +15,7 @@ import {
   type LoxoneConnectionConfig,
   type NormalizedLoxoneConfig,
 } from '../LoxoneConfig';
-import { COMPOSITE_BINDERS, CONTROL_BINDERS, type PlannedAccessory, type ServiceBinding } from './ControlBinders';
+import { COMPOSITE_BINDERS, CONTROL_BINDERS, type Disposer, type PlannedAccessory, type ServiceBinding } from './ControlBinders';
 import { RoomBridgePublisher } from './RoomBridgePublisher';
 
 const MAX_CONNECT_ATTEMPTS = 6;
@@ -32,7 +32,7 @@ export class LoxoneBindingCoordinator {
   private started = false;
   private rebuilding = false;
   /** Per-accessory disposer, so a rebuild can drop old subscriptions before re-binding. */
-  private readonly disposers = new Map<string, () => void>();
+  private readonly disposers = new Map<string, Disposer>();
   /** Control types without a HomeKit mapping, logged once each (avoids per-rebuild spam). */
   private readonly loggedUnsupported = new Set<string>();
   /** What the last rebuild exposed and left out (for the host's UI). */
@@ -99,7 +99,7 @@ export class LoxoneBindingCoordinator {
 
   /** Releases the connection and all engine subscriptions (host shutdown). */
   async stop(): Promise<void> {
-    this.disposers.forEach((dispose) => dispose());
+    this.disposers.forEach((dispose) => dispose(true));
     this.disposers.clear();
     await this.publisher?.dispose();
     const client = this.client;
@@ -343,9 +343,9 @@ export class LoxoneBindingCoordinator {
   }
 
   /** Builds the planned service(s) on the accessory, binds each, prunes the rest. */
-  private applyBindings(accessory: HomeKitAccessory, planned: PlannedAccessory): () => void {
+  private applyBindings(accessory: HomeKitAccessory, planned: PlannedAccessory): Disposer {
     const bindings = planned.services;
-    const disposers: Array<() => void> = [];
+    const disposers: Disposer[] = [];
     const kept = new Set<Service>();
 
     for (const binding of bindings) {
@@ -370,7 +370,7 @@ export class LoxoneBindingCoordinator {
     if (planned.prune !== false) {
       this.pruneOtherServices(accessory, kept);
     }
-    return () => disposers.forEach((dispose) => dispose());
+    return (removed) => disposers.forEach((dispose) => dispose(removed));
   }
 
   /** Resolves (creating if needed) the HomeKit service for a binding, by subtype when present. */
@@ -406,14 +406,14 @@ export class LoxoneBindingCoordinator {
       if (seen.has(accessory.UUID)) {
         continue;
       }
-      this.disposers.get(accessory.UUID)?.();
+      this.disposers.get(accessory.UUID)?.(true);
       this.disposers.delete(accessory.UUID);
       this.platform.log.info(`[BindingEngine] Removing accessory no longer present: ${accessory.displayName}`);
       this.store.unregister(accessory);
     }
     // Room-bridge accessories no longer present.
     for (const accessory of this.publisher.prune(seen)) {
-      this.disposers.get(accessory.UUID)?.();
+      this.disposers.get(accessory.UUID)?.(true);
       this.disposers.delete(accessory.UUID);
       this.platform.log.info(`[BindingEngine] Removing accessory no longer present: ${accessory.displayName}`);
     }
