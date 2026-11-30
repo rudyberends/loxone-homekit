@@ -18,9 +18,13 @@ import {
 import { COMPOSITE_BINDERS, CONTROL_BINDERS, type Disposer, type PlannedAccessory, type ServiceBinding } from './ControlBinders';
 import { RoomBridgePublisher } from './RoomBridgePublisher';
 
+/** After this many failed connects `ready` resolves and the failures are no longer logged one by one. */
 const MAX_CONNECT_ATTEMPTS = 6;
-/** The room bridges go live this long after the first bind when the Miniserver never reports its states as settled. */
-const ROOM_BRIDGE_PUBLISH_FALLBACK_MS = 30_000;
+/** How long the Miniserver gets to report its states as settled before what there is is bound and published. */
+const SETTLE_FALLBACK_MS = 30_000;
+/** A rebuild that waits for a state is done again after this long, at most this many times. */
+const PENDING_RETRY_MS = 2000;
+const MAX_PENDING_RETRIES = 15;
 
 /**
  * The core's engine: owns the loxone-ts-client connection, discovers every
@@ -40,7 +44,10 @@ export class LoxoneBindingCoordinator {
   /** What the last rebuild exposed and left out (for the host's UI). */
   private exposed: ExposedAccessory[] = [];
   private skipped: SkippedControl[] = [];
-  private publishFallback?: NodeJS.Timeout;
+  private settleFallback?: NodeJS.Timeout;
+  private pendingRetry?: NodeJS.Timeout;
+  private pendingRetries = 0;
+  private stopped = false;
   private settle!: () => void;
   /**
    * Resolves when the accessories are complete: the Miniserver's states are in (or did not
@@ -100,34 +107,79 @@ export class LoxoneBindingCoordinator {
     this.client = client;
     // Re-bind (and prune) once the state burst settles, and again after each reconnect re-sync.
     client.on('statesSettled', () => this.rebuild(true));
+    // A changed structure hands out new handles: the old ones get no more states. The rebuild
+    // that takes them comes with `statesSettled`; should that not come, with the fallback.
+    client.on('structureChanged', () => this.armSettleFallback());
 
     if (!(await this.connectWithRetry(client))) {
-      this.platform.log.error('[BindingEngine] Could not connect to the Miniserver; no accessories available this run');
-      this.settle();
-      return;
+      return; // stopped while it was still trying
     }
     this.rebuild(false);
-    // The room bridges go live with the first `statesSettled` rebuild. Should that never come,
-    // they go live with what there is rather than not at all.
-    this.publishFallback = setTimeout(() => this.publishRoomBridges(), ROOM_BRIDGE_PUBLISH_FALLBACK_MS);
-    this.publishFallback.unref();
+    this.armSettleFallback();
+  }
+
+  /**
+   * `statesSettled` is the Miniserver being quiet for a moment after its states: on a busy
+   * one that moment may not come. After half a minute without it the accessories are bound
+   * to what there is (without pruning: the states may be incomplete) and the room bridges go
+   * live, rather than not at all.
+   */
+  private armSettleFallback(): void {
+    this.clearSettleFallback();
+    this.settleFallback = setTimeout(() => {
+      this.settleFallback = undefined;
+      this.platform.log.debug('[BindingEngine] The Miniserver did not settle; binding what there is');
+      this.rebuild(false);
+      this.publishRoomBridges();
+    }, SETTLE_FALLBACK_MS);
+    this.settleFallback.unref();
+  }
+
+  private clearSettleFallback(): void {
+    if (this.settleFallback) {
+      clearTimeout(this.settleFallback);
+      this.settleFallback = undefined;
+    }
+  }
+
+  /**
+   * `statesSettled` can also come before a state that arrives late (a mood list after the
+   * tables). A rebuild that had to leave something open is done again shortly, a few times.
+   */
+  private retryWhenPending(pending: boolean): void {
+    if (this.pendingRetry) {
+      clearTimeout(this.pendingRetry);
+      this.pendingRetry = undefined;
+    }
+    if (!pending) {
+      this.pendingRetries = 0;
+      return;
+    }
+    if (this.pendingRetries >= MAX_PENDING_RETRIES || this.stopped) {
+      return;
+    }
+    this.pendingRetries++;
+    this.pendingRetry = setTimeout(() => {
+      this.pendingRetry = undefined;
+      this.rebuild(true);
+    }, PENDING_RETRY_MS);
+    this.pendingRetry.unref();
   }
 
   private publishRoomBridges(): void {
-    if (this.publishFallback) {
-      clearTimeout(this.publishFallback);
-      this.publishFallback = undefined;
-    }
+    this.clearSettleFallback();
     this.publisher?.finalize();
     this.settle();
   }
 
   /** Releases the connection and all engine subscriptions (host shutdown). */
   async stop(): Promise<void> {
+    this.stopped = true;
     this.settle();
-    if (this.publishFallback) {
-      clearTimeout(this.publishFallback);
-      this.publishFallback = undefined;
+    this.clearSettleFallback();
+    if (this.pendingRetry) {
+      clearTimeout(this.pendingRetry);
+      this.pendingRetry = undefined;
     }
     this.disposers.forEach((dispose) => dispose(true));
     this.disposers.clear();
@@ -146,19 +198,35 @@ export class LoxoneBindingCoordinator {
     return new LoxoneClient(this.buildHost(), config.username ?? '', config.password ?? '', options); // both checked in start()
   }
 
+  /**
+   * Connects, trying for as long as it takes: a host that starts before the Miniserver (after a
+   * power cut, say) gets its accessories when the Miniserver is there. After the first attempts
+   * `ready` resolves, so a host that waits for it is not held up. False when stopped meanwhile.
+   */
   private async connectWithRetry(client: LoxoneClient): Promise<boolean> {
-    for (let attempt = 1; attempt <= MAX_CONNECT_ATTEMPTS; attempt++) {
+    for (let attempt = 1; !this.stopped; attempt++) {
       try {
         await client.connect();
+        if (this.stopped) {
+          await client.disconnect().catch(() => undefined);
+          return false;
+        }
         this.platform.log.info(`[BindingEngine] Connected to Miniserver at ${this.buildHost()}`);
         return true;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const delayMs = Math.min(30000, 2000 * 2 ** Math.min(attempt - 1, 4));
         const seconds = Math.round(delayMs / 1000);
-        this.platform.log.warn(
-          `[BindingEngine] Connect attempt ${attempt}/${MAX_CONNECT_ATTEMPTS} failed: ${message}. Retrying in ${seconds}s`,
-        );
+        if (attempt < MAX_CONNECT_ATTEMPTS) {
+          this.platform.log.warn(`[BindingEngine] Connect attempt ${attempt} failed: ${message}. Retrying in ${seconds}s`);
+        } else if (attempt === MAX_CONNECT_ATTEMPTS) {
+          this.platform.log.error(
+            `[BindingEngine] Could not connect to the Miniserver (${message}); no accessories for now. Trying again every ${seconds}s`,
+          );
+          this.settle();
+        } else {
+          this.platform.log.debug(`[BindingEngine] Connect attempt ${attempt} failed: ${message}`);
+        }
         await delay(delayMs);
       }
     }
@@ -176,6 +244,7 @@ export class LoxoneBindingCoordinator {
       const filter = normalizeLoxoneConfig(this.platform.config);
       const seen = new Set<string>();
       let incomplete = false;
+      let pending = false;
       const exposed: ExposedAccessory[] = [];
       const skipped: SkippedControl[] = [];
       const skip = (handle: ControlHandle, reason: SkipReason) =>
@@ -189,7 +258,7 @@ export class LoxoneBindingCoordinator {
         }
         // Isolate each control: one binder throwing must not abort the whole rebuild.
         try {
-          const plan = this.plan(handle, client);
+          const plan = this.plan(handle, client, () => (pending = true));
           if (plan.length === 0) {
             skip(handle, CONTROL_BINDERS[handle.type] || COMPOSITE_BINDERS[handle.type] ? 'unclassified' : 'unsupported');
           }
@@ -228,9 +297,14 @@ export class LoxoneBindingCoordinator {
       // incomplete, and pruning then would unregister still-valid accessories.
       if (prune && incomplete) {
         this.platform.log.warn('[BindingEngine] Skipping prune this round (a control failed to bind; live set incomplete)');
+      } else if (prune && pending && this.pendingRetries < MAX_PENDING_RETRIES) {
+        // A state a plan needs (a mood list) is not in yet: what it gives is unknown, not gone.
+        // (Waited for long enough, it is taken for absent, and pruning goes ahead.)
+        this.platform.log.debug('[BindingEngine] Skipping prune this round (waiting for a state)');
       } else if (prune) {
         this.prune(seen);
       }
+      this.retryWhenPending(pending);
 
       // Publish any room bridge that gained its first accessory (no-op in single-bridge mode), but
       // only once the states are in. Some accessories exist only by a state (a lighting controller's
@@ -247,10 +321,10 @@ export class LoxoneBindingCoordinator {
   }
 
   /** Expands a top-level control into the accessories it should produce (1 for most, several for composites). */
-  private plan(handle: ControlHandle, client: LoxoneClient): PlannedAccessory[] {
+  private plan(handle: ControlHandle, client: LoxoneClient, pending: () => void): PlannedAccessory[] {
     const composite = COMPOSITE_BINDERS[handle.type];
     if (composite) {
-      return composite(this.platform, handle, client);
+      return composite(this.platform, handle, client, pending);
     }
     const binder = CONTROL_BINDERS[handle.type];
     if (!binder) {

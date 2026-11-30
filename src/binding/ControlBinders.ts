@@ -101,6 +101,8 @@ export type CompositeBinder = (
   platform: LoxoneHomeKit,
   handle: ControlHandle,
   client: LoxoneClient,
+  /** Call when a state the plan needs has not arrived yet: what is planned now is not all there will be. */
+  pending: () => void,
 ) => PlannedAccessory[];
 
 const switchBinder: ControlBinder = (platform, handle) => {
@@ -341,7 +343,7 @@ function isLightControllerMaster(lc: LightControllerV2Control, uuidAction: strin
   );
 }
 
-const lightControllerComposite: CompositeBinder = (platform, handle, client) => {
+const lightControllerComposite: CompositeBinder = (platform, handle, client, pending) => {
   const lc = handle as LightControllerV2Control;
   const room = lc.roomName ?? 'Unassigned';
   const planned: PlannedAccessory[] = [];
@@ -352,6 +354,9 @@ const lightControllerComposite: CompositeBinder = (platform, handle, client) => 
   // switches render as separate sliders (#165). Behaviour is identical (On only).
   const moodMode = platform.config.options?.MoodSwitches;
   // moodId 0 and 778 are the "all off" moods, not real scenes.
+  if ((moodMode === 'separate' || moodMode === 'enabled') && lc.moods === undefined) {
+    pending(); // the mood list is a state: until it is in, the moods are unknown, not absent
+  }
   const moods = (lc.moods ?? []).filter((mood) => mood.id !== 0 && mood.id !== 778);
   if (moodMode === 'separate') {
     for (const mood of moods) {

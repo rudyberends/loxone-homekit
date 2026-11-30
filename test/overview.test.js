@@ -224,3 +224,29 @@ test('ready() does not keep a host waiting when there is nothing to wait for', a
   await stopped.stop();
   await stopped.ready();
 });
+
+test('moods that are not known yet are not taken for gone', () => {
+  const controller = {
+    uuid: 'u-lc', name: 'Verlichting', type: 'LightControllerV2', roomName: 'Woonkamer',
+    moods: [{ id: 1, name: 'Helder' }], activeMoods: [],
+    control: { details: {}, subControls: new Map() },
+    onState: (_state, listener, options) => {
+      if (options?.emitCurrent) listener();
+      return () => undefined;
+    },
+  };
+  const { core, main } = makeCore({ options: { MoodSwitches: 'enabled' } }, [controller], ROOMS);
+  const coordinator = core.bindingCoordinator;
+  const moods = () => main.filter((accessory) => accessory.UUID === hap.uuid.generate('u-lc'));
+  assert.equal(moods().length, 1);
+
+  // A reconnect: the states "settle" before the mood list has arrived. The accessory stays.
+  controller.moods = undefined;
+  coordinator.rebuild(true);
+  assert.equal(moods().length, 1, 'unknown is not absent');
+
+  // The list arrives without the moods (they were removed in Loxone Config): now it goes.
+  controller.moods = [];
+  coordinator.rebuild(true);
+  assert.equal(moods().length, 0);
+});
