@@ -74,11 +74,21 @@ function bindIntercom(
     disposers.push(bindDoorReleaseSwitch(context, accessory, subHandle));
   }
 
+  // --- IntercomV2 native motion: bound anew with each binding, as its handle is per structure ---
+  let nativeMotion = false;
+  if (isV2) {
+    const disposeMotion = bindNativeMotion(context, accessory, control as IntercomV2Control, client);
+    if (disposeMotion) {
+      nativeMotion = true;
+      disposers.push(disposeMotion);
+    }
+  }
+
   // --- Camera + HKSV (configure once per accessory) ---
   if (!camerasConfigured.has(accessory)) {
     const doorbellTrigger = { triggerDoorbell: () => doorbell.triggerDoorbell() };
     if (isV2) {
-      disposers.push(configureV2Camera(context, accessory, control as IntercomV2Control, client, doorbellTrigger));
+      disposers.push(configureV2Camera(context, accessory, control as IntercomV2Control, doorbellTrigger, nativeMotion));
     } else {
       void configureV1Camera(context, accessory, handle, doorbellTrigger).catch((error) => {
         context.log.warn(`[${control.name}] Camera configuration failed: ${(error as Error).message}`);
@@ -164,8 +174,8 @@ function configureV2Camera(
   context: IntercomContext,
   accessory: HomeKitAccessory,
   control: IntercomV2Control,
-  client: LoxoneClient,
   doorbellTrigger: { triggerDoorbell: () => void },
+  nativeMotion: boolean,
 ): () => void {
   // The V2 LAN IP arrives asynchronously via the `address` state.
   const handle = control as IntercomLike;
@@ -182,8 +192,7 @@ function configureV2Camera(
       const streamUrl = `http://${address}/mjpg/video.mjpg`;
       const twoWayContext: TwoWayAudioContext = { mode: 'loxone-intercom-v2', signalingBaseUrl: `http://${address}` };
 
-      const nativeMotionBound = bindNativeMotion(context, accessory, control, client);
-      const useSnapshotMotion = context.settings.enableHKSV && !nativeMotionBound;
+      const useSnapshotMotion = context.settings.enableHKSV && !nativeMotion;
       initializeCamera(context, accessory, streamUrl, undefined, auth, doorbellTrigger, undefined, twoWayContext, useSnapshotMotion);
     }, { emitCurrent: true });
   } catch (error) {
@@ -218,16 +227,19 @@ function initializeCamera(
   }
 }
 
-/** Best-effort native motion sensor for an IntercomV2 (a nearby motion control sharing the device UUID prefix). */
+/**
+ * Best-effort native motion sensor for an IntercomV2 (a nearby motion control sharing
+ * the device UUID prefix). Returns its disposer, or nothing when there is none.
+ */
 function bindNativeMotion(
   context: IntercomContext,
   accessory: HomeKitAccessory,
   control: IntercomV2Control,
   client: LoxoneClient,
-): boolean {
+): (() => void) | undefined {
   const deviceUuid = control.control.details['deviceUuid'];
   if (typeof deviceUuid !== 'string') {
-    return false;
+    return undefined;
   }
   const prefix = deviceUuid.split('-')[0];
   const candidates = client.items({ includeSubControls: true }).filter(
@@ -238,7 +250,7 @@ function bindNativeMotion(
       item.control.stateNames.length > 0,
   );
   if (candidates.length === 0) {
-    return false;
+    return undefined;
   }
 
   const best = candidates.sort((a, b) => motionScore(b) - motionScore(a))[0];
@@ -247,12 +259,13 @@ function bindNativeMotion(
   const service = accessory.getServiceById(context.hap.Service.MotionSensor, 'intercom-native-motion')
     ?? accessory.addService(context.hap.Service.MotionSensor, motionName, 'intercom-native-motion');
   const detected = service.getCharacteristic(C.MotionDetected);
-  detected.onGet(() => best.state('active')?.booleanValue ?? false);
-  if (best.state('active')) {
-    best.onState('active', () => detected.updateValue(best.state('active')?.booleanValue ?? false), { emitCurrent: true });
+  const read = (): boolean => best.state('active')?.booleanValue ?? false;
+  detected.onGet(read);
+  context.log.debug(`[${control.name}] Native IntercomV2 motion sensor bound (${best.name}).`);
+  if (!best.state('active')) {
+    return () => undefined;
   }
-  context.log.info(`[${control.name}] Native IntercomV2 motion sensor bound (${best.name}).`);
-  return true;
+  return best.onState('active', () => detected.updateValue(read()), { emitCurrent: true });
 }
 
 function motionScore(item: ControlHandle): number {
