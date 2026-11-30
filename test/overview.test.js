@@ -155,3 +155,40 @@ test('overview: one accessory of a control that gives several is left out on its
     delete COMPOSITE_BINDERS.TwoLamps;
   }
 });
+
+test('a room bridge goes live only once the states are in, so it has its moods from the first moment', () => {
+  // A lighting controller's moods come from its mood list, a state: right after connect there is none yet.
+  const controller = {
+    uuid: 'u-lc',
+    name: 'Verlichting',
+    type: 'LightControllerV2',
+    roomName: 'Woonkamer',
+    moods: undefined,
+    activeMoods: [],
+    control: { details: {}, subControls: new Map() },
+    onState: (_state, listener, options) => {
+      if (options?.emitCurrent) listener();
+      return () => undefined;
+    },
+  };
+  const { core } = makeCore(
+    { rooms: { Woonkamer: { bridge: true } }, options: { MoodSwitches: 'enabled' } },
+    [makeSwitch('u-lamp', 'Lamp', 'Woonkamer'), controller],
+    ROOMS,
+  );
+  const coordinator = core.bindingCoordinator;
+  const published = [];
+  coordinator.publisher.finalize = () => {
+    published.push(coordinator.publisher.bridges().map((bridge) => `${bridge.room}: ${bridge.accessories}`));
+  };
+
+  // The first bind, before the states: the lamp is there, the moods are not. Nothing goes live.
+  coordinator.rebuild(false);
+  assert.deepEqual(published, []);
+
+  // The states have settled: the moods are known, and the bridge goes live with both accessories.
+  controller.moods = [{ id: 1, name: 'Helder' }, { id: 2, name: 'Avond' }];
+  coordinator.rebuild(true);
+  assert.deepEqual(published, [['Woonkamer: 2']]);
+  assert.ok(core.overview().accessories.some((accessory) => accessory.name === 'Moods' && accessory.bridge === 'Woonkamer'));
+});

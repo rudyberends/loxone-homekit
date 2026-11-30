@@ -19,6 +19,8 @@ import { COMPOSITE_BINDERS, CONTROL_BINDERS, type Disposer, type PlannedAccessor
 import { RoomBridgePublisher } from './RoomBridgePublisher';
 
 const MAX_CONNECT_ATTEMPTS = 6;
+/** The room bridges go live this long after the first bind when the Miniserver never reports its states as settled. */
+const ROOM_BRIDGE_PUBLISH_FALLBACK_MS = 30_000;
 
 /**
  * The core's engine: owns the loxone-ts-client connection, discovers every
@@ -38,6 +40,7 @@ export class LoxoneBindingCoordinator {
   /** What the last rebuild exposed and left out (for the host's UI). */
   private exposed: ExposedAccessory[] = [];
   private skipped: SkippedControl[] = [];
+  private publishFallback?: NodeJS.Timeout;
   /** Publishes per-room HAP bridges for rooms configured with `bridge: true`; other rooms use the main bridge. */
   private readonly publisher = new RoomBridgePublisher(this.platform);
 
@@ -69,7 +72,7 @@ export class LoxoneBindingCoordinator {
    * Connects the client (with bounded retry) and binds all controls. The initial
    * bind doesn't prune (deferred accessories — moods, irrigation zones, the
    * camera — need state that arrives in the burst); the first `statesSettled`
-   * rebuild prunes anything no longer present. Idempotent.
+   * rebuild prunes anything no longer present, and puts the room bridges live. Idempotent.
    */
   async start(): Promise<void> {
     if (this.started) {
@@ -95,10 +98,26 @@ export class LoxoneBindingCoordinator {
       return;
     }
     this.rebuild(false);
+    // The room bridges go live with the first `statesSettled` rebuild. Should that never come,
+    // they go live with what there is rather than not at all.
+    this.publishFallback = setTimeout(() => this.publishRoomBridges(), ROOM_BRIDGE_PUBLISH_FALLBACK_MS);
+    this.publishFallback.unref();
+  }
+
+  private publishRoomBridges(): void {
+    if (this.publishFallback) {
+      clearTimeout(this.publishFallback);
+      this.publishFallback = undefined;
+    }
+    this.publisher?.finalize();
   }
 
   /** Releases the connection and all engine subscriptions (host shutdown). */
   async stop(): Promise<void> {
+    if (this.publishFallback) {
+      clearTimeout(this.publishFallback);
+      this.publishFallback = undefined;
+    }
     this.disposers.forEach((dispose) => dispose(true));
     this.disposers.clear();
     await this.publisher?.dispose();
@@ -202,8 +221,13 @@ export class LoxoneBindingCoordinator {
         this.prune(seen);
       }
 
-      // Publish any room bridge that gained its first accessory this round (no-op in single-bridge mode).
-      this.publisher?.finalize();
+      // Publish any room bridge that gained its first accessory (no-op in single-bridge mode), but
+      // only once the states are in. Some accessories exist only by a state (a lighting controller's
+      // moods come from its mood list): a bridge published before that lacks them, HomeKit takes
+      // them for removed, and when they appear a moment later they are new to it, without their room.
+      if (prune) {
+        this.publishRoomBridges();
+      }
       this.exposed = exposed;
       this.skipped = skipped;
     } finally {
