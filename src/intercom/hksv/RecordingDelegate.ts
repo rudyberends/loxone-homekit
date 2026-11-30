@@ -12,7 +12,7 @@ import { Readable } from 'stream';
 import { once } from 'events';
 import { Buffer } from 'buffer';
 import { env } from 'process';
-import type { LoxoneHomeKit } from '../../LoxoneHomeKit';
+import type { IntercomContext } from '../IntercomContext';
 import { PreBuffer, Mp4Session } from './Prebuffer';
 import type { Hap, HostLogger } from '../../HomeKitHost';
 
@@ -138,19 +138,19 @@ export class RecordingDelegate implements CameraRecordingDelegate {
   private shuttingDown = false;
 
   constructor(
-    private readonly platform: LoxoneHomeKit,
+    private readonly context: IntercomContext,
     streamUrl: string,
     base64auth: string,
     cameraName: string,
   ) {
-    this.log = platform.log;
-    this.hap = platform.hap;
+    this.log = context.log;
+    this.hap = context.hap;
     this.videoProcessor = 'ffmpeg';
     this.streamUrl = streamUrl;
     this.base64auth = base64auth;
     this.cameraName = cameraName;
 
-    platform.host.onShutdown(() => {
+    context.onShutdown(() => {
       this.shuttingDown = true;
       this.log.info(`[${this.cameraName}] Shutting down recording delegate`, this.streamUrl);
       // Abort all active streams

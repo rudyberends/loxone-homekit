@@ -1,4 +1,4 @@
-import type { LoxoneHomeKit } from '../../LoxoneHomeKit';
+import type { IntercomContext } from '../IntercomContext';
 import { get as httpGet } from 'http';
 import { get as httpsGet } from 'https';
 import {
@@ -110,7 +110,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
   private snapshotUrl?: string;
 
   constructor(
-      private readonly platform: LoxoneHomeKit,
+      private readonly context: IntercomContext,
       streamUrl: string,
       base64auth: string,
       cameraName: string,
@@ -119,51 +119,51 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       twoWayAudioContext?: TwoWayAudioContext,
   ) {
     //this.camera = camera;
-    this.hap = this.platform.hap;
+    this.hap = this.context.hap;
     this.streamUrl = streamUrl;
     this.base64auth = base64auth;
     this.cameraName = cameraName;
     this.snapshotUrl = snapshotUrl;
     this.twoWayAudioTemplateVars = twoWayAudioTemplateVars;
     this.twoWayAudioContext = twoWayAudioContext;
-    this.twoWayAudioOutputArgs = this.platform.config?.Advanced?.TwoWayAudioOutputArgs;
-    const isTwoWayEnabledInConfig = this.platform.config?.Advanced?.EnableTwoWayAudio ?? false;
+    this.twoWayAudioOutputArgs = this.context.settings.twoWayAudioOutputArgs;
+    const isTwoWayEnabledInConfig = this.context.settings.enableTwoWayAudio;
     const useLoxoneAutoMode = isTwoWayEnabledInConfig && this.twoWayAudioContext?.mode === 'loxone-intercom-v2';
     const useCustomArgsMode = isTwoWayEnabledInConfig && !!this.twoWayAudioOutputArgs;
 
     if (useLoxoneAutoMode) {
       this.twoWayAudioMode = 'loxone-intercom-v2';
       this.twoWayAudioEnabled = true;
-      this.platform.log.info(`[${this.cameraName}] Two-way audio enabled (automatic Loxone mode).`);
+      this.context.log.info(`[${this.cameraName}] Two-way audio enabled (automatic Loxone mode).`);
     } else if (useCustomArgsMode) {
       this.twoWayAudioMode = 'custom-args';
       this.twoWayAudioEnabled = true;
-      this.platform.log.info(`[${this.cameraName}] Two-way audio enabled (custom FFmpeg output args).`);
+      this.context.log.info(`[${this.cameraName}] Two-way audio enabled (custom FFmpeg output args).`);
     } else {
       this.twoWayAudioMode = 'disabled';
       this.twoWayAudioEnabled = false;
       if (isTwoWayEnabledInConfig) {
-        this.platform.log.warn(
+        this.context.log.warn(
           `[${this.cameraName}] Two-way audio requested, but no compatible mode is available. ` +
           'For non-Loxone cameras set Advanced.TwoWayAudioOutputArgs.',
         );
       }
     }
 
-    const enableHKSV = this.platform.config.enableHKSV ?? false;
+    const enableHKSV = this.context.settings.enableHKSV;
 
     if (enableHKSV) {
-      this.recordingDelegate = new RecordingDelegate(this.platform, this.streamUrl, this.base64auth, this.cameraName);
-      this.platform.log.info(`[${this.cameraName}] HKSV is Activated for this configuration.`);
+      this.recordingDelegate = new RecordingDelegate(this.context, this.streamUrl, this.base64auth, this.cameraName);
+      this.context.log.info(`[${this.cameraName}] HKSV is Activated for this configuration.`);
     } else {
       this.recordingDelegate = undefined;
-      this.platform.log.info(`[${this.cameraName}] HKSV is Disabled for this configuration.`);
+      this.context.log.info(`[${this.cameraName}] HKSV is Disabled for this configuration.`);
     }
 
     // Handle shutdown
-    platform.host.onShutdown(() => {
+    context.onShutdown(() => {
       this.isShuttingDown = true;
-      this.platform.log.debug(`[${this.cameraName}] Streaming delegate is shutting down`);
+      this.context.log.debug(`[${this.cameraName}] Streaming delegate is shutting down`);
       Object.keys(this.ongoingSessions).forEach((sessionId) => this.stopStream(sessionId));
       Object.values(this.pendingSessions).forEach((session) => session.returnAudioSplitter?.close());
       this.pendingSessions = {};
@@ -272,13 +272,13 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       try {
         session.socket?.close();
       } catch (error) {
-        this.platform.log.error(`[${this.cameraName}] Error occurred closing socket: ${error}`);
+        this.context.log.error(`[${this.cameraName}] Error occurred closing socket: ${error}`);
       }
 
       try {
         session.mainProcess?.stop();
       } catch (error) {
-        this.platform.log.error(
+        this.context.log.error(
           `[${this.cameraName}] Error occurred terminating main FFmpeg process: ${error}`,
         );
       }
@@ -286,7 +286,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       try {
         session.homekitAudioProcess?.stop();
       } catch (error) {
-        this.platform.log.error(
+        this.context.log.error(
           `[${this.cameraName}] Error occurred terminating HomeKit audio process: ${error}`,
         );
       }
@@ -296,7 +296,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       try {
         session.loxoneTalkback?.stop();
       } catch (error) {
-        this.platform.log.error(
+        this.context.log.error(
           `[${this.cameraName}] Error occurred terminating Loxone talkback session: ${error}`,
         );
       }
@@ -304,7 +304,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       try {
         session.returnProcess?.stop();
       } catch (error) {
-        this.platform.log.error(
+        this.context.log.error(
           `[${this.cameraName}] Error occurred terminating two-way audio process: ${error}`,
         );
       }
@@ -312,7 +312,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       delete this.ongoingSessions[sessionId];
       delete this.pendingSessions[sessionId];
 
-      this.platform.log.info(`[${this.cameraName}] Stopped video stream.`);
+      this.context.log.info(`[${this.cameraName}] Stopped video stream.`);
       return;
     }
 
@@ -332,7 +332,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     const now = Date.now();
 
     if (useCache && this.cachedSnapshot && now - this.cachedAt < this.cacheTtlMs) {
-      this.platform.log.debug(`[${this.cameraName}] Snapshot cache hit`);
+      this.context.log.debug(`[${this.cameraName}] Snapshot cache hit`);
       return this.cachedSnapshot;
     }
 
@@ -358,11 +358,11 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
         if (snapshot) {
           this.cachedSnapshot = snapshot;
           this.cachedAt = Date.now();
-          this.platform.log.debug(`[${this.cameraName}] Captured snapshot via HTTP`);
+          this.context.log.debug(`[${this.cameraName}] Captured snapshot via HTTP`);
           return snapshot;
         }
       } catch (error) {
-        this.platform.log.debug(
+        this.context.log.debug(
           `[${this.cameraName}] HTTP snapshot failed, falling back to FFmpeg: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
@@ -372,10 +372,10 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       const snapshot = await this.fetchSnapshot(width, height);
       this.cachedSnapshot = snapshot;
       this.cachedAt = Date.now();
-      this.platform.log.debug(`[${this.cameraName}] Captured snapshot via FFmpeg at ${width}x${height}`);
+      this.context.log.debug(`[${this.cameraName}] Captured snapshot via FFmpeg at ${width}x${height}`);
       return snapshot;
     } catch (error) {
-      this.platform.log.debug(
+      this.context.log.debug(
         `[${this.cameraName}] FFmpeg snapshot failed: ${error instanceof Error ? error.message : String(error)}`,
       );
       return null;
@@ -403,7 +403,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
         headers: requestHeaders,
       }, (response) => {
         if (response.statusCode !== 200) {
-          this.platform.log.debug(`[${this.cameraName}] Snapshot HTTP request failed with status ${response.statusCode}`);
+          this.context.log.debug(`[${this.cameraName}] Snapshot HTTP request failed with status ${response.statusCode}`);
           response.destroy();
           resolve(null);
           return;
@@ -428,18 +428,18 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
 
         response.on('error', (error) => {
           hasError = true;
-          this.platform.log.debug(`[${this.cameraName}] Snapshot HTTP response error: ${error.message}`);
+          this.context.log.debug(`[${this.cameraName}] Snapshot HTTP response error: ${error.message}`);
           resolve(null);
         });
       });
 
       request.on('error', (error) => {
-        this.platform.log.debug(`[${this.cameraName}] Snapshot HTTP request error: ${error.message}`);
+        this.context.log.debug(`[${this.cameraName}] Snapshot HTTP request error: ${error.message}`);
         resolve(null);
       });
 
       request.on('timeout', () => {
-        this.platform.log.debug(`[${this.cameraName}] Snapshot HTTP request timeout`);
+        this.context.log.debug(`[${this.cameraName}] Snapshot HTTP request timeout`);
         request.destroy();
         resolve(null);
       });
@@ -450,7 +450,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     request: SnapshotRequest,
     callback: SnapshotRequestCallback,
   ): Promise<void> {
-    this.platform.log.debug(`[${this.cameraName}] Snapshot requested: ${request.width} x ${request.height}`);
+    this.context.log.debug(`[${this.cameraName}] Snapshot requested: ${request.width} x ${request.height}`);
 
     try {
       const snapshot = await this.coalescedSnapshot(request.width, request.height);
@@ -461,14 +461,14 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
 
       // Fall back to the last good frame rather than failing the request outright.
       if (this.cachedSnapshot) {
-        this.platform.log.debug(`[${this.cameraName}] Snapshot failed; serving last cached frame`);
+        this.context.log.debug(`[${this.cameraName}] Snapshot failed; serving last cached frame`);
         callback(undefined, this.cachedSnapshot);
         return;
       }
 
       callback(new Error('Snapshot unavailable'));
     } catch (error) {
-      this.platform.log.error(`[${this.cameraName}] Snapshot error: ${error instanceof Error ? error.message : String(error)}`);
+      this.context.log.error(`[${this.cameraName}] Snapshot error: ${error instanceof Error ? error.message : String(error)}`);
       callback(error instanceof Error ? error : new Error(String(error)));
     }
   }
@@ -511,7 +511,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       ffmpeg.stderr.on('data', (data) => {
         const line = data.toString();
         if (/error|failed|unable|not found/i.test(line)) {
-          this.platform.log.error(`[${this.cameraName}] Snapshot error: ${line.trim()}`);
+          this.context.log.error(`[${this.cameraName}] Snapshot error: ${line.trim()}`);
         }
       });
 
@@ -596,7 +596,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
   ) {
     switch (request.type) {
       case this.hap.StreamRequestTypes.START: {
-        this.platform.log.info(
+        this.context.log.info(
           // eslint-disable-next-line max-len
           `[${this.cameraName}] Started video stream: ${request.video.width}x${request.video.height}, ${request.video.fps} fps, ${request.video.max_bit_rate} kbps`,
         );
@@ -606,7 +606,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       }
 
       case this.hap.StreamRequestTypes.RECONFIGURE: {
-        this.platform.log.debug(
+        this.context.log.debug(
           `[${this.cameraName}] Reconfigure stream requested:
           ${request.video.width}x${request.video.height}, ${request.video.fps} fps, ${request.video.max_bit_rate} kbps (Ignored)`,
         );
@@ -616,7 +616,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       }
 
       case this.hap.StreamRequestTypes.STOP: {
-        this.platform.log.debug(`[${this.cameraName}] Stop stream requested`);
+        this.context.log.debug(`[${this.cameraName}] Stop stream requested`);
 
         this.stopStream(request.sessionID);
         callback();
@@ -629,7 +629,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     const sessionInfo = this.pendingSessions[request.sessionID];
 
     if (!sessionInfo) {
-      this.platform.log.error(`[${this.cameraName}] Error finding session information.`);
+      this.context.log.error(`[${this.cameraName}] Error finding session information.`);
       callback(new Error('Error finding session information'));
       return;
     }
@@ -657,7 +657,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       || requestedHeight !== targetHeight
       || requestedBitrate !== videoBitrate
     ) {
-      this.platform.log.info(
+      this.context.log.info(
         `[${this.cameraName}] Live stream quality floor applied: `
         + `${requestedWidth}x${requestedHeight}@${requestedBitrate}kbps -> `
         + `${targetWidth}x${targetHeight}@${videoBitrate}kbps`,
@@ -707,7 +707,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     activeSession.socket = createSocket(sessionInfo.addressVersion === 'ipv6' ? 'udp6' : 'udp4');
 
     activeSession.socket.on('error', (err: Error) => {
-      this.platform.log.error(`[${this.cameraName}] Socket error: ${err.message}`);
+      this.context.log.error(`[${this.cameraName}] Socket error: ${err.message}`);
       this.stopStream(request.sessionID);
     });
 
@@ -716,7 +716,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
         clearTimeout(activeSession.timeout);
       }
       activeSession.timeout = setTimeout(() => {
-        this.platform.log.info(`[${this.cameraName}] Device appears to be inactive. Stopping stream.`);
+        this.context.log.info(`[${this.cameraName}] Device appears to be inactive. Stopping stream.`);
         this.controller.forceStopStreamingSession(request.sessionID);
         this.stopStream(request.sessionID);
       }, request.video.rtcp_interval * 5 * 1000);
@@ -729,7 +729,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       request.sessionID,
       cameraUtils().defaultFfmpegPath,
       ffmpegArgs,
-      this.platform.log,
+      this.context.log,
       true,
       this,
       callback,
@@ -749,7 +749,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     request: StartStreamRequest,
   ): void {
     if (!sessionInfo.returnAudioSplitter) {
-      this.platform.log.warn(`[${this.cameraName}] No RTP splitter available for two-way audio. Skipping talkback setup.`);
+      this.context.log.warn(`[${this.cameraName}] No RTP splitter available for two-way audio. Skipping talkback setup.`);
       return;
     }
 
@@ -768,7 +768,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
   ): void {
     const outputArgs = this.buildTwoWayAudioOutputArgs();
     if (!outputArgs.length) {
-      this.platform.log.warn(`[${this.cameraName}] Two-way audio output args are empty. Skipping talkback setup.`);
+      this.context.log.warn(`[${this.cameraName}] Two-way audio output args are empty. Skipping talkback setup.`);
       return;
     }
 
@@ -781,17 +781,17 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
 
       void activeSession.returnProcess.start()
         .then((splitterPort) => {
-          this.platform.log.info(
+          this.context.log.info(
             `[${this.cameraName}] Two-way audio started (RTP splitter on port ${splitterPort}).`,
           );
         })
         .catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
-          this.platform.log.error(`[${this.cameraName}] Failed to start two-way audio: ${message}`);
+          this.context.log.error(`[${this.cameraName}] Failed to start two-way audio: ${message}`);
         });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.platform.log.error(`[${this.cameraName}] Could not initialize two-way audio: ${message}`);
+      this.context.log.error(`[${this.cameraName}] Could not initialize two-way audio: ${message}`);
     }
   }
 
@@ -802,7 +802,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
   ): void {
     const signalingBaseUrl = this.resolveLoxoneSignalingBaseUrl();
     if (!signalingBaseUrl) {
-      this.platform.log.warn(
+      this.context.log.warn(
         `[${this.cameraName}] Could not resolve Loxone signaling URL. Skipping two-way audio.`,
       );
       return;
@@ -824,13 +824,13 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.platform.log.error(`[${this.cameraName}] Could not initialize Loxone return-audio transcoder: ${message}`);
+      this.context.log.error(`[${this.cameraName}] Could not initialize Loxone return-audio transcoder: ${message}`);
       return;
     }
 
     void activeSession.returnProcess.start()
       .then(async (splitterPort) => {
-        this.platform.log.info(
+        this.context.log.info(
           `[${this.cameraName}] Loxone return-audio transcoder started (RTP splitter on port ${splitterPort}).`,
         );
 
@@ -840,11 +840,11 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
         }
 
         const talkback = new LoxoneTalkbackSession({
-          platform: this.platform,
+          log: this.context.log,
           cameraName: this.cameraName,
           signalingBaseUrl,
-          username: this.platform.config.username ?? '',
-          getToken: () => this.platform.getCommunicationToken(),
+          username: this.context.settings.username,
+          getToken: () => this.context.communicationToken(),
           onIncomingPcm: (chunk: Buffer) => this.feedHomeKitIncomingAudio(activeSession, chunk),
         });
 
@@ -861,14 +861,14 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
           request,
         );
 
-        this.platform.log.info(`[${this.cameraName}] Two-way audio started (Loxone WebRTC talkback).`);
+        this.context.log.info(`[${this.cameraName}] Two-way audio started (Loxone WebRTC talkback).`);
       })
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
         const sessionStillActive = this.ongoingSessions[request.sessionID] === activeSession;
 
         if (!sessionStillActive || this.isShuttingDown) {
-          this.platform.log.debug(`[${this.cameraName}] Loxone two-way audio startup cancelled: ${message}`);
+          this.context.log.debug(`[${this.cameraName}] Loxone two-way audio startup cancelled: ${message}`);
           return;
         }
 
@@ -879,7 +879,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
         activeSession.homekitAudioProcess = undefined;
         activeSession.returnProcess?.stop();
         activeSession.returnProcess = undefined;
-        this.platform.log.error(`[${this.cameraName}] Failed to start Loxone two-way audio: ${message}`);
+        this.context.log.error(`[${this.cameraName}] Failed to start Loxone two-way audio: ${message}`);
       });
   }
 
@@ -890,7 +890,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
   ): FfmpegStreamingProcess | undefined {
     const audioCodec = this.getAudioCodecArgs(request);
     if (!audioCodec) {
-      this.platform.log.debug(
+      this.context.log.debug(
         `[${this.cameraName}] Unsupported HomeKit audio codec for inbound bridge: ${request.audio.codec}`,
       );
       return undefined;
@@ -923,14 +923,14 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       '-progress', 'pipe:1',
     ];
 
-    this.platform.log.info(`[${this.cameraName}] Starting Loxone inbound audio bridge to HomeKit.`);
+    this.context.log.info(`[${this.cameraName}] Starting Loxone inbound audio bridge to HomeKit.`);
 
     return new FfmpegStreamingProcess(
       `${this.cameraName}-audio`,
       sessionId,
       cameraUtils().defaultFfmpegPath,
       ffmpegArgs,
-      this.platform.log,
+      this.context.log,
       true,
       this,
       undefined,
@@ -980,7 +980,7 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
       stdin.write(chunk);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.platform.log.debug(`[${this.cameraName}] Failed to write inbound PCM to HomeKit bridge: ${message}`);
+      this.context.log.debug(`[${this.cameraName}] Failed to write inbound PCM to HomeKit bridge: ${message}`);
     }
   }
 
@@ -992,8 +992,8 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     return new (cameraUtils().ReturnAudioTranscoder)({
       ffmpegPath: cameraUtils().defaultFfmpegPath,
       logger: {
-        error: (log: string): void => this.platform.log.error(`[${this.cameraName}] [Talkback] ${log}`),
-        info: (log: string): void => this.platform.log.debug(`[${this.cameraName}] [Talkback] ${log}`),
+        error: (log: string): void => this.context.log.error(`[${this.cameraName}] [Talkback] ${log}`),
+        info: (log: string): void => this.context.log.debug(`[${this.cameraName}] [Talkback] ${log}`),
       },
       logLabel: `${this.cameraName}-talkback`,
       outputArgs,

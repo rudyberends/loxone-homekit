@@ -1,10 +1,10 @@
 import type { ControlHandle, IntercomControl, IntercomSecuredDetails, IntercomV2Control, LoxoneClient } from 'loxone-ts-client';
-import type { LoxoneHomeKit } from '../../LoxoneHomeKit';
-import { sanitizeName } from '../../AccessoryNameRegistry';
-import { CameraService, type TwoWayAudioContext, type TwoWayAudioTemplateVars } from '../../homekit/services/Camera';
-import { CameraMotionSensor } from '../../homekit/services/CameraMotionSensor';
-import { Doorbell } from '../../homekit/services/Doorbell';
-import type { HomeKitAccessory } from '../../HomeKitHost';
+import { sanitizeName } from '../AccessoryNameRegistry';
+import type { HomeKitAccessory } from '../HomeKitHost';
+import type { IntercomContext } from './IntercomContext';
+import { CameraService, type TwoWayAudioContext, type TwoWayAudioTemplateVars } from './services/Camera';
+import { CameraMotionSensor } from './services/CameraMotionSensor';
+import { Doorbell } from './services/Doorbell';
 
 /** Accessories whose camera controller has already been configured (configure once, not per rebuild). */
 const camerasConfigured = new WeakSet<HomeKitAccessory>();
@@ -15,17 +15,34 @@ interface IntercomLike extends ControlHandle {
 }
 
 /**
- * Binds an Intercom/IntercomV2 onto its accessory: a Doorbell (rung by the `bell`
- * state), the door-release sub-controls as switches, and — once — the camera +
- * HKSV controller (reusing the existing CameraService glue). The camera stream is
- * derived from the typed handle's `securedDetails()` (V1) or `address` (V2); the
- * Miniserver token for two-way audio now comes from `platform.getCommunicationToken()`.
- *
- * NOTE: the camera/HKSV path cannot be unit/CI-verified — verify against a real
- * intercom in a running Homebridge.
+ * Binds Intercoms and IntercomV2s onto their accessories. The core holds one and
+ * reaches the intercom through it alone; the intercom reaches the core only
+ * through its {@link IntercomContext}.
  */
-export function bindIntercom(
-  platform: LoxoneHomeKit,
+export class IntercomBinder {
+  constructor(private readonly context: IntercomContext) {}
+
+  /**
+   * Binds an Intercom/IntercomV2 onto its accessory: a Doorbell (rung by the `bell`
+   * state), the door-release sub-controls as switches, and — once — the camera +
+   * HKSV controller. The camera stream is derived from the typed handle's
+   * `securedDetails()` (V1) or `address` (V2). Returns a disposer.
+   *
+   * NOTE: the camera/HKSV path cannot be unit/CI-verified — verify against a real
+   * intercom in a running Homebridge.
+   */
+  bind(
+    accessory: HomeKitAccessory,
+    control: IntercomControl | IntercomV2Control,
+    client: LoxoneClient,
+    isV2: boolean,
+  ): () => void {
+    return bindIntercom(this.context, accessory, control, client, isV2);
+  }
+}
+
+function bindIntercom(
+  context: IntercomContext,
   accessory: HomeKitAccessory,
   control: IntercomControl | IntercomV2Control,
   client: LoxoneClient,
@@ -35,7 +52,7 @@ export function bindIntercom(
   const handle = control as IntercomLike;
 
   // --- Doorbell (primary service), rung by the `bell` state ---
-  const doorbell = new Doorbell(platform, accessory);
+  const doorbell = new Doorbell(context, accessory);
   try {
     disposers.push(
       handle.onState('bell', () => {
@@ -45,7 +62,7 @@ export function bindIntercom(
       }, { emitCurrent: false }),
     );
   } catch (error) {
-    platform.log.warn(`[${control.name}] No bell state to subscribe (${(error as Error).message})`);
+    context.log.warn(`[${control.name}] No bell state to subscribe (${(error as Error).message})`);
   }
 
   // --- Door-release sub-controls as switches ---
@@ -54,17 +71,17 @@ export function bindIntercom(
     if (!subHandle) {
       continue;
     }
-    disposers.push(bindDoorReleaseSwitch(platform, accessory, subHandle));
+    disposers.push(bindDoorReleaseSwitch(context, accessory, subHandle));
   }
 
   // --- Camera + HKSV (configure once per accessory) ---
   if (!camerasConfigured.has(accessory)) {
     const doorbellTrigger = { triggerDoorbell: () => doorbell.triggerDoorbell() };
     if (isV2) {
-      disposers.push(configureV2Camera(platform, accessory, control as IntercomV2Control, client, doorbellTrigger));
+      disposers.push(configureV2Camera(context, accessory, control as IntercomV2Control, client, doorbellTrigger));
     } else {
-      void configureV1Camera(platform, accessory, handle, doorbellTrigger).catch((error) => {
-        platform.log.warn(`[${control.name}] Camera configuration failed: ${(error as Error).message}`);
+      void configureV1Camera(context, accessory, handle, doorbellTrigger).catch((error) => {
+        context.log.warn(`[${control.name}] Camera configuration failed: ${(error as Error).message}`);
       });
     }
   }
@@ -72,13 +89,13 @@ export function bindIntercom(
   return () => disposers.forEach((dispose) => dispose());
 }
 
-function bindDoorReleaseSwitch(platform: LoxoneHomeKit, accessory: HomeKitAccessory, sub: ControlHandle): () => void {
-  const C = platform.Characteristic;
+function bindDoorReleaseSwitch(context: IntercomContext, accessory: HomeKitAccessory, sub: ControlHandle): () => void {
+  const C = context.hap.Characteristic;
   const subtype = `intercom-sub:${sub.uuid}`;
   const name = sanitizeName(sub.name) || 'Output';
   const service =
-    accessory.getServiceById(platform.Service.Switch, subtype) ??
-    accessory.addService(platform.Service.Switch, name, subtype);
+    accessory.getServiceById(context.hap.Service.Switch, subtype) ??
+    accessory.addService(context.hap.Service.Switch, name, subtype);
   service.addOptionalCharacteristic(C.ConfiguredName);
   service.setCharacteristic(C.ConfiguredName, name);
 
@@ -96,7 +113,7 @@ function bindDoorReleaseSwitch(platform: LoxoneHomeKit, accessory: HomeKitAccess
 }
 
 async function configureV1Camera(
-  platform: LoxoneHomeKit,
+  context: IntercomContext,
   accessory: HomeKitAccessory,
   handle: IntercomLike,
   doorbellTrigger: { triggerDoorbell: () => void },
@@ -104,7 +121,7 @@ async function configureV1Camera(
   const secured = await handle.securedDetails();
   const videoInfo = secured?.videoInfo;
   if (!videoInfo) {
-    platform.log.debug(`[${handle.name}] No videoInfo in securedDetails; camera not configured.`);
+    context.log.debug(`[${handle.name}] No videoInfo in securedDetails; camera not configured.`);
     return;
   }
 
@@ -136,15 +153,15 @@ async function configureV1Camera(
   }
 
   if (!streamUrl) {
-    platform.log.warn(`[${handle.name}] No usable stream URL for intercom.`);
+    context.log.warn(`[${handle.name}] No usable stream URL for intercom.`);
     return;
   }
 
-  initializeCamera(platform, accessory, streamUrl, snapshotUrl, auth, doorbellTrigger, buildTwoWayVars(secured), undefined);
+  initializeCamera(context, accessory, streamUrl, snapshotUrl, auth, doorbellTrigger, buildTwoWayVars(secured), undefined);
 }
 
 function configureV2Camera(
-  platform: LoxoneHomeKit,
+  context: IntercomContext,
   accessory: HomeKitAccessory,
   control: IntercomV2Control,
   client: LoxoneClient,
@@ -161,22 +178,22 @@ function configureV2Camera(
       if (!address) {
         return;
       }
-      const auth = Buffer.from(`${platform.config.username}:${platform.config.password}`, 'utf8').toString('base64');
+      const auth = Buffer.from(`${context.settings.username}:${context.settings.password}`, 'utf8').toString('base64');
       const streamUrl = `http://${address}/mjpg/video.mjpg`;
       const twoWayContext: TwoWayAudioContext = { mode: 'loxone-intercom-v2', signalingBaseUrl: `http://${address}` };
 
-      const nativeMotionBound = bindNativeMotion(platform, accessory, control, client);
-      const useSnapshotMotion = (platform.config.enableHKSV ?? false) && !nativeMotionBound;
-      initializeCamera(platform, accessory, streamUrl, undefined, auth, doorbellTrigger, undefined, twoWayContext, useSnapshotMotion);
+      const nativeMotionBound = bindNativeMotion(context, accessory, control, client);
+      const useSnapshotMotion = context.settings.enableHKSV && !nativeMotionBound;
+      initializeCamera(context, accessory, streamUrl, undefined, auth, doorbellTrigger, undefined, twoWayContext, useSnapshotMotion);
     }, { emitCurrent: true });
   } catch (error) {
-    platform.log.warn(`[${handle.name}] No address state for IntercomV2 (${(error as Error).message})`);
+    context.log.warn(`[${handle.name}] No address state for IntercomV2 (${(error as Error).message})`);
     return () => undefined;
   }
 }
 
 function initializeCamera(
-  platform: LoxoneHomeKit,
+  context: IntercomContext,
   accessory: HomeKitAccessory,
   streamUrl: string,
   snapshotUrl: string | undefined,
@@ -184,26 +201,26 @@ function initializeCamera(
   doorbellTrigger: { triggerDoorbell: () => void },
   twoWayVars: TwoWayAudioTemplateVars | undefined,
   twoWayContext: TwoWayAudioContext | undefined,
-  enableSnapshotMotion = platform.config.enableHKSV ?? false,
+  enableSnapshotMotion = context.settings.enableHKSV,
 ): void {
   if (camerasConfigured.has(accessory)) {
     return;
   }
   camerasConfigured.add(accessory);
 
-  const camera = new CameraService(platform, accessory, streamUrl, snapshotUrl, auth, twoWayVars, twoWayContext);
+  const camera = new CameraService(context, accessory, streamUrl, snapshotUrl, auth, twoWayVars, twoWayContext);
   if (enableSnapshotMotion) {
     // eslint-disable-next-line no-new -- registers its own polling + characteristics on the accessory
-    new CameraMotionSensor(platform, accessory, camera, doorbellTrigger);
-    platform.log.info(`[${accessory.displayName}] Camera + snapshot motion configured.`);
+    new CameraMotionSensor(context, accessory, camera, doorbellTrigger);
+    context.log.info(`[${accessory.displayName}] Camera + snapshot motion configured.`);
   } else {
-    platform.log.info(`[${accessory.displayName}] Camera configured: ${streamUrl}`);
+    context.log.info(`[${accessory.displayName}] Camera configured: ${streamUrl}`);
   }
 }
 
 /** Best-effort native motion sensor for an IntercomV2 (a nearby motion control sharing the device UUID prefix). */
 function bindNativeMotion(
-  platform: LoxoneHomeKit,
+  context: IntercomContext,
   accessory: HomeKitAccessory,
   control: IntercomV2Control,
   client: LoxoneClient,
@@ -225,16 +242,16 @@ function bindNativeMotion(
   }
 
   const best = candidates.sort((a, b) => motionScore(b) - motionScore(a))[0];
-  const C = platform.Characteristic;
+  const C = context.hap.Characteristic;
   const motionName = sanitizeName(`${control.name} Motion`) || 'Motion';
-  const service = accessory.getServiceById(platform.Service.MotionSensor, 'intercom-native-motion')
-    ?? accessory.addService(platform.Service.MotionSensor, motionName, 'intercom-native-motion');
+  const service = accessory.getServiceById(context.hap.Service.MotionSensor, 'intercom-native-motion')
+    ?? accessory.addService(context.hap.Service.MotionSensor, motionName, 'intercom-native-motion');
   const detected = service.getCharacteristic(C.MotionDetected);
   detected.onGet(() => best.state('active')?.booleanValue ?? false);
   if (best.state('active')) {
     best.onState('active', () => detected.updateValue(best.state('active')?.booleanValue ?? false), { emitCurrent: true });
   }
-  platform.log.info(`[${control.name}] Native IntercomV2 motion sensor bound (${best.name}).`);
+  context.log.info(`[${control.name}] Native IntercomV2 motion sensor bound (${best.name}).`);
   return true;
 }
 

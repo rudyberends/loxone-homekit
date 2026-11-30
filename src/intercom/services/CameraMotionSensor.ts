@@ -1,5 +1,5 @@
 import { Service } from 'hap-nodejs';
-import type { LoxoneHomeKit } from '../../LoxoneHomeKit';
+import type { IntercomContext } from '../IntercomContext';
 import { CameraService } from './Camera';
 import type { HomeKitAccessory } from '../../HomeKitHost';
 
@@ -31,17 +31,17 @@ export class CameraMotionSensor {
   private state = { MotionDetected: false };
 
   constructor(
-    private readonly platform: LoxoneHomeKit,
+    private readonly context: IntercomContext,
     private readonly accessory: HomeKitAccessory,
     private readonly camera: CameraService,
     private readonly doorbellService?: { triggerDoorbell: () => void },
   ) {
-    this.jpegHeaderSize = platform.config?.Advanced?.JpegHeaderSize ?? 623;
+    this.jpegHeaderSize = context.settings.jpegHeaderSize;
 
     this.setupService();
     this.startPolling();
 
-    platform.host.onShutdown(() => {
+    context.onShutdown(() => {
       this.shuttingDown = true;
       if (this.loopTimer) {
         clearTimeout(this.loopTimer);
@@ -51,17 +51,17 @@ export class CameraMotionSensor {
         clearTimeout(this.resetTimer);
         this.resetTimer = undefined;
       }
-      this.platform.log.debug(`[${this.accessory.displayName}] Motion detection stopped (shutdown)`);
+      this.context.log.debug(`[${this.accessory.displayName}] Motion detection stopped (shutdown)`);
     });
   }
 
   public setupService(): void {
     this.service =
-      this.accessory.getService(this.platform.Service.MotionSensor) ||
-      this.accessory.addService(this.platform.Service.MotionSensor);
+      this.accessory.getService(this.context.hap.Service.MotionSensor) ||
+      this.accessory.addService(this.context.hap.Service.MotionSensor);
 
     this.service
-      .getCharacteristic(this.platform.Characteristic.MotionDetected)
+      .getCharacteristic(this.context.hap.Characteristic.MotionDetected)
       .onGet(() => this.state.MotionDetected);
   }
 
@@ -110,7 +110,7 @@ export class CameraMotionSensor {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.platform.log.debug(`[${this.accessory.displayName}] Motion polling error: ${message}`);
+      this.context.log.debug(`[${this.accessory.displayName}] Motion polling error: ${message}`);
       nextDelay = this.handleSnapshotFailure();
     } finally {
       this.polling = false;
@@ -142,7 +142,7 @@ export class CameraMotionSensor {
 
   private handleSnapshotFailure(): number {
     if (this.snapshotFailures < 3) {
-      this.platform.log.warn(
+      this.context.log.warn(
         `[${this.accessory.displayName}] Snapshot unavailable`,
       );
     }
@@ -183,11 +183,11 @@ export class CameraMotionSensor {
 
   private triggerMotion(now: number): void {
     if (!this.state.MotionDetected) {
-      this.platform.log.info(`[${this.accessory.displayName}] Motion detected`);
+      this.context.log.info(`[${this.accessory.displayName}] Motion detected`);
       this.state.MotionDetected = true;
 
       this.service?.updateCharacteristic(
-        this.platform.Characteristic.MotionDetected,
+        this.context.hap.Characteristic.MotionDetected,
         true,
       );
       this.triggerDoorbellFromMotion();
@@ -202,7 +202,7 @@ export class CameraMotionSensor {
   }
 
   private triggerDoorbellFromMotion(): void {
-    if (!this.platform.config?.Advanced?.MotionTriggersDoorbell) {
+    if (!this.context.settings.motionTriggersDoorbell) {
       return;
     }
 
@@ -210,7 +210,7 @@ export class CameraMotionSensor {
       this.doorbellService?.triggerDoorbell();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.platform.log.warn(`[${this.accessory.displayName}] Failed to trigger doorbell from motion: ${message}`);
+      this.context.log.warn(`[${this.accessory.displayName}] Failed to trigger doorbell from motion: ${message}`);
     }
   }
 
@@ -219,11 +219,11 @@ export class CameraMotionSensor {
       return;
     }
 
-    this.platform.log.info(`[${this.accessory.displayName}] Motion ended`);
+    this.context.log.info(`[${this.accessory.displayName}] Motion ended`);
     this.state.MotionDetected = false;
 
     this.service?.updateCharacteristic(
-      this.platform.Characteristic.MotionDetected,
+      this.context.hap.Characteristic.MotionDetected,
       false,
     );
 

@@ -1,4 +1,4 @@
-import type { LoxoneHomeKit } from '../../LoxoneHomeKit';
+import type { IntercomContext } from '../IntercomContext';
 import { streamingDelegate } from '../hksv/StreamingDelegate';
 import { get as httpGet } from 'http';
 import { get as httpsGet } from 'https';
@@ -15,7 +15,7 @@ export type TwoWayAudioContext = {
  * HomeKit-compatible MJPEG streaming and snapshot functionality.
  */
 export class CameraService {
-  private readonly platform: LoxoneHomeKit;
+  private readonly context: IntercomContext;
   private readonly accessory: HomeKitAccessory;
   private readonly base64auth: string;
   private readonly streamUrl: string;
@@ -26,7 +26,7 @@ export class CameraService {
   private streamingDelegate!: streamingDelegate;
 
   constructor(
-    platform: LoxoneHomeKit,
+    context: IntercomContext,
     accessory: HomeKitAccessory,
     streamUrl: string,
     snapshotUrl: string | undefined,
@@ -34,7 +34,7 @@ export class CameraService {
     twoWayAudioTemplateVars?: TwoWayAudioTemplateVars,
     twoWayAudioContext?: TwoWayAudioContext,
   ) {
-    this.platform = platform;
+    this.context = context;
     this.accessory = accessory;
     this.streamUrl = streamUrl;
     this.snapshotUrl = snapshotUrl;
@@ -51,7 +51,7 @@ export class CameraService {
    */
   private setupService(): void {
     this.streamingDelegate = new streamingDelegate(
-      this.platform,
+      this.context,
       this.streamUrl,
       this.base64auth,
       this.accessory.displayName,
@@ -103,7 +103,7 @@ export class CameraService {
           response.destroy();
 
           if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
-            this.platform.log.debug(
+            this.context.log.debug(
               `[${this.accessory.displayName}] SnapshotSize status ${response.statusCode ?? 'unknown'}.`,
             );
             return resolve(null);
@@ -115,28 +115,28 @@ export class CameraService {
             : contentLengthHeader;
 
           if (!header) {
-            this.platform.log.debug(`[${this.accessory.displayName}] No Content-Length header present.`);
+            this.context.log.debug(`[${this.accessory.displayName}] No Content-Length header present.`);
             return resolve(null);
           }
 
           const size = Number(header);
           if (Number.isFinite(size) && size > 0) {
-            this.platform.log.debug(`[${this.accessory.displayName}] Content-Length: ${size} bytes`);
+            this.context.log.debug(`[${this.accessory.displayName}] Content-Length: ${size} bytes`);
             return resolve(size);
           }
 
-          this.platform.log.debug(`[${this.accessory.displayName}] Invalid Content-Length header: ${header}`);
+          this.context.log.debug(`[${this.accessory.displayName}] Invalid Content-Length header: ${header}`);
           resolve(null);
         },
       );
 
       request.on('error', (err) => {
-        this.platform.log.debug(`[${this.accessory.displayName}] SnapshotSize error: ${err.message}`);
+        this.context.log.debug(`[${this.accessory.displayName}] SnapshotSize error: ${err.message}`);
         resolve(null);
       });
 
       request.on('timeout', () => {
-        this.platform.log.debug(`[${this.accessory.displayName}] SnapshotSize timeout`);
+        this.context.log.debug(`[${this.accessory.displayName}] SnapshotSize timeout`);
         request.destroy();
         resolve(null);
       });

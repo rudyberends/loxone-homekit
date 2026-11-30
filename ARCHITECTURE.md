@@ -14,10 +14,10 @@ This package has one product boundary: Loxone <-> HomeKit. It is the core behind
 | Control routing | `ControlBinders` (`CONTROL_BINDERS`, `COMPOSITE_BINDERS`) | Mapping each Loxone control `type` to a `PlannedAccessory` (which HomeKit service(s) and which bindings). | Talking to the Miniserver. |
 | Binding tables | `binding/tables/*Bindings.ts` | Declarative characteristic ⇄ state/command bindings per control family (lighting, covering, fan, sensor, thermostat, alarm, radio, switch, pushbutton, mood, contact, smoke). | Imperative service construction. |
 | Binding engine | `BindingEngine.bindCharacteristics`, `CharacteristicBinding`, `ServiceResolver` | Applying a binding: wiring a HAP characteristic to a control's Loxone state (`handle.onState`) and command (`handle.send`). | Inventing command strings or reaching past the typed handle. |
-| Complex binders | `binding/binders/*` | Imperative wiring for controls that are not a simple table: `intercom` (+ HKSV), `nfcCodeTouch`, `irrigation`, `color`. | Generic command/state rules where a table suffices. |
+| Complex binders | `binding/binders/*` | Imperative wiring for controls that are not a simple table: `nfcCodeTouch`, `irrigation`, `color`. | Generic command/state rules where a table suffices. |
 | Per-room publishing | `RoomBridgePublisher` | One HAP `Bridge` per room, deterministic pairing identity, and the manifest the config UI reads. | Loxone semantics. |
 | Naming | `AccessoryNameRegistry` | Clean, unique, HAP-safe, UUID-stable accessory names. | — |
-| Media | `homekit/hksv/*`, `homekit/services/*` | Camera streaming, HKSV recording + prebuffer, doorbell, motion, WebRTC talkback. | Generic command/state routing. |
+| Intercom | `intercom/*` (entry: `intercom/index.ts`) | Intercom/IntercomV2 binding, camera streaming, HKSV recording + prebuffer, doorbell, motion, WebRTC talkback. | The core: it sees only its `IntercomContext`. |
 
 ## Command And State Rules
 
@@ -37,11 +37,25 @@ This package has one product boundary: Loxone <-> HomeKit. It is the core behind
 - the binding coordinator stays independent of concrete protocol event shapes;
 - transport behavior can evolve in `loxone-ts-client` without leaking into HomeKit mapping code.
 
-## Intercom & Media Boundary
+## Intercom Boundary
 
-Intercom and IntercomV2 are intentionally a separate bounded context. They include HKSV, WebRTC signaling, prebuffering, talkback, camera streams, and Miniserver token use — flows that are not the same as normal command/state accessories. They live in `homekit/hksv/*` and `homekit/services/*`, wired up by `binding/binders/intercomBinder.ts`.
+Intercom and IntercomV2 are intentionally a separate bounded context. They include HKSV, WebRTC signaling, prebuffering, talkback, camera streams, and Miniserver token use — flows that are not the same as normal command/state accessories. They live in `intercom/`:
 
-The command/state architecture still plans the regular Doorbell/Camera/MotionSensor accessory where useful, but the media and signaling code stays isolated from the generic binding tables and the `ControlHandle` command/state rules.
+| Module | Owns |
+| --- | --- |
+| `intercom/index.ts` | The only entry point for the rest of the package. |
+| `intercom/IntercomContext.ts` | What the intercom gets from the core: HAP, log, its settings, the Miniserver token. |
+| `intercom/IntercomBinder.ts` | Binding an Intercom/IntercomV2 onto its accessory: doorbell, door-release switches, camera, motion. |
+| `intercom/services/*` | Camera, doorbell and snapshot-motion services. |
+| `intercom/hksv/*` | Streaming, HKSV recording + prebuffer, Loxone WebRTC talkback. |
+
+The rules, checked by `test/boundaries.test.js`:
+
+- The rest of the package imports from `intercom/index.ts` only. The core holds one `IntercomBinder` (`LoxoneHomeKit.intercom`) and builds its `IntercomContext`.
+- The intercom imports from the rest of the package only `HomeKitHost` (types) and `AccessoryNameRegistry`. It never sees `LoxoneHomeKit`, the binding coordinator or the binding tables.
+- The intercom's Loxone side goes through `loxone-ts-client`'s typed handles (`securedDetails()`, `address`, sub-controls), like any binder.
+
+Keeping the context narrow is what makes the intercom movable: should it ever need a package of its own, it moves as is.
 
 ## Release Rules
 

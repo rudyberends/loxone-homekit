@@ -8,7 +8,7 @@ import {
   randomBytes,
 } from 'crypto';
 import { createRsaPublicKey } from './rsa';
-import type { LoxoneHomeKit } from '../../LoxoneHomeKit';
+import type { HostLogger } from '../../HomeKitHost';
 
 type JsonRpcMessage = {
   jsonrpc?: string;
@@ -108,7 +108,7 @@ interface WrtcModuleLike {
 }
 
 export interface LoxoneTalkbackOptions {
-  platform: LoxoneHomeKit;
+  log: HostLogger;
   cameraName: string;
   signalingBaseUrl: string;
   username: string;
@@ -160,7 +160,7 @@ export class LoxoneTalkbackSession {
       await this.connectAndAuthorize();
       const info = await this.getDeviceInfo();
       await this.initializePeerConnection(info);
-      this.options.platform.log.info(
+      this.options.log.info(
         `[${this.options.cameraName}] Loxone WebRTC talkback signaling established.`,
       );
     } catch (error) {
@@ -196,7 +196,7 @@ export class LoxoneTalkbackSession {
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        this.options.platform.log.debug(
+        this.options.log.debug(
           `[${this.options.cameraName}] Failed to feed PCM frame to WebRTC source: ${message}`,
         );
       }
@@ -289,7 +289,7 @@ export class LoxoneTalkbackSession {
       const error = new Error(`Signaling socket closed: ${reasonText}`);
       this.rejectReadyPromise(error);
       if (!this.stopped) {
-        this.options.platform.log.debug(
+        this.options.log.debug(
           `[${this.options.cameraName}] Loxone signaling socket closed: ${reasonText}`,
         );
       }
@@ -307,7 +307,7 @@ export class LoxoneTalkbackSession {
       return info as Record<string, unknown>;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.options.platform.log.debug(
+      this.options.log.debug(
         `[${this.options.cameraName}] Loxone signaling info() failed, continuing without TURN details: ${message}`,
       );
       return {};
@@ -363,7 +363,7 @@ export class LoxoneTalkbackSession {
         }
         void this.sendNotification('iceGatheringFinished', null).catch((error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
-          this.options.platform.log.debug(
+          this.options.log.debug(
             `[${this.options.cameraName}] Failed to send iceGatheringFinished: ${message}`,
           );
         });
@@ -372,7 +372,7 @@ export class LoxoneTalkbackSession {
     this.peerConnection.onconnectionstatechange = () => {
       const state = this.peerConnection?.connectionState;
       if (state === 'failed' || state === 'disconnected' || state === 'closed') {
-        this.options.platform.log.debug(
+        this.options.log.debug(
           `[${this.options.cameraName}] Loxone WebRTC connection state: ${state}`,
         );
       }
@@ -385,7 +385,7 @@ export class LoxoneTalkbackSession {
 
       const audioSinkCtor = this.wrtc?.nonstandard?.RTCAudioSink;
       if (!audioSinkCtor) {
-        this.options.platform.log.debug(
+        this.options.log.debug(
           `[${this.options.cameraName}] wrtc nonstandard.RTCAudioSink is not available.`,
         );
         return;
@@ -445,7 +445,7 @@ export class LoxoneTalkbackSession {
 
       const offerSummary = describeSdpMlineOrder(offerSdp);
       const answerSummary = describeSdpMlineOrder(answer.sdp ?? '');
-      this.options.platform.log.debug(
+      this.options.log.debug(
         `[${this.options.cameraName}] Remote SDP m-line mismatch. `
         + `offer=${offerSummary}; answer=${answerSummary}`,
       );
@@ -453,7 +453,7 @@ export class LoxoneTalkbackSession {
       const candidates = buildReorderedAnswerCandidates(offerSdp, answer.sdp ?? '');
       for (const candidate of candidates) {
         try {
-          this.options.platform.log.debug(
+          this.options.log.debug(
             `[${this.options.cameraName}] Retrying remote SDP with candidate order: `
             + `${describeSdpMlineOrder(candidate)}`,
           );
@@ -463,7 +463,7 @@ export class LoxoneTalkbackSession {
           return;
         } catch (candidateError) {
           const candidateMessage = candidateError instanceof Error ? candidateError.message : String(candidateError);
-          this.options.platform.log.debug(
+          this.options.log.debug(
             `[${this.options.cameraName}] Reordered SDP candidate rejected: ${candidateMessage}`,
           );
         }
@@ -541,7 +541,7 @@ export class LoxoneTalkbackSession {
         await this.peerConnection?.addIceCandidate(candidate);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        this.options.platform.log.debug(
+        this.options.log.debug(
           `[${this.options.cameraName}] Failed to flush remote ICE candidate: ${message}`,
         );
       }
@@ -560,7 +560,7 @@ export class LoxoneTalkbackSession {
       ]);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.options.platform.log.debug(
+      this.options.log.debug(
         `[${this.options.cameraName}] Failed to send local ICE candidate: ${message}`,
       );
     }
@@ -573,7 +573,7 @@ export class LoxoneTalkbackSession {
     try {
       rpc = JSON.parse(payload) as JsonRpcMessage;
     } catch (error) {
-      this.options.platform.log.debug(
+      this.options.log.debug(
         `[${this.options.cameraName}] Invalid JSON received from signaling channel.`,
       );
       return;
@@ -601,7 +601,7 @@ export class LoxoneTalkbackSession {
           this.sendRpcSuccess(id, authData);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
-          this.options.platform.log.debug(
+          this.options.log.debug(
             `[${this.options.cameraName}] Loxone auth response fallback (no encrypted payload): ${message}`,
           );
           this.sendRpcSuccess(id);
@@ -633,7 +633,7 @@ export class LoxoneTalkbackSession {
     }
 
     if (method === 'kick' && !this.stopped) {
-      this.options.platform.log.debug(`[${this.options.cameraName}] Loxone signaling kick received.`);
+      this.options.log.debug(`[${this.options.cameraName}] Loxone signaling kick received.`);
     }
   }
 
@@ -689,7 +689,7 @@ export class LoxoneTalkbackSession {
         await this.peerConnection.addIceCandidate(candidate);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        this.options.platform.log.debug(
+        this.options.log.debug(
           `[${this.options.cameraName}] Failed to add remote ICE candidate: ${message}`,
         );
       }
@@ -714,7 +714,7 @@ export class LoxoneTalkbackSession {
       throw new Error('No active Loxone communication token available');
     }
 
-    this.options.platform.log.debug(
+    this.options.log.debug(
       `[${this.options.cameraName}] Loxone auth challenge: modulus=${modulus?.length ?? 0}, `
       + `exponent=${exponent?.length ?? 0}, fullPublicKey=${fullPublicKey ? 'yes' : 'no'}`,
     );

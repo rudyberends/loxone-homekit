@@ -27,7 +27,6 @@ import type {
 import type { LoxoneHomeKit } from '../LoxoneHomeKit';
 import { bindCharacteristics } from './BindingEngine';
 import { bindColorPicker } from './binders/colorBinder';
-import { bindIntercom } from './binders/intercomBinder';
 import { bindIrrigation } from './binders/irrigationBinder';
 import { bindNfcCodeTouch } from './binders/nfcCodeTouchBinder';
 import { resolveAnalogSensor, resolveDigitalSensor, resolveSwitchService } from './ServiceResolver';
@@ -400,7 +399,7 @@ const lightControllerComposite: CompositeBinder = (platform, handle, client) => 
 };
 
 // Intercom → one accessory: a Doorbell + door-release switches + the camera/HKSV
-// controller (the camera glue stays; see ./binders/intercomBinder). prune is off
+// controller (see ../intercom). prune is off
 // because the camera controller adds its own services outside the plan.
 const intercomComposite: CompositeBinder = (platform, handle, client) => {
   const control = handle as IntercomControl;
@@ -410,7 +409,7 @@ const intercomComposite: CompositeBinder = (platform, handle, client) => {
     name: control.name,
     room: control.roomName ?? 'Unassigned',
     services: [],
-    bindAccessory: (accessory: HomeKitAccessory) => bindIntercom(platform, accessory, control, client, false),
+    bindAccessory: (accessory: HomeKitAccessory) => platform.intercom.bind(accessory, control, client, false),
     prune: false,
   }];
 };
@@ -423,7 +422,7 @@ const intercomV2Composite: CompositeBinder = (platform, handle, client) => {
     name: control.name,
     room: control.roomName ?? 'Unassigned',
     services: [],
-    bindAccessory: (accessory: HomeKitAccessory) => bindIntercom(platform, accessory, control, client, true),
+    bindAccessory: (accessory: HomeKitAccessory) => platform.intercom.bind(accessory, control, client, true),
     prune: false,
   }];
 };

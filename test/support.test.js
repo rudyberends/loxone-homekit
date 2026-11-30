@@ -4,9 +4,9 @@ const crypto = require('node:crypto');
 
 const { AccessoryNameRegistry, sanitizeName } = require('../dist/AccessoryNameRegistry');
 const { normalizeLoxoneConfig, validateLoxoneConnectionConfig } = require('../dist/LoxoneConfig');
-const sdp = require('../dist/homekit/hksv/sdp');
-const rsa = require('../dist/homekit/hksv/rsa');
-const ffmpegArgs = require('../dist/homekit/hksv/ffmpegArgs');
+const sdp = require('../dist/intercom/hksv/sdp');
+const rsa = require('../dist/intercom/hksv/rsa');
+const ffmpegArgs = require('../dist/intercom/hksv/ffmpegArgs');
 
 // Supporting glue that survives the binding migration: the name registry, the
 // config normaliser, and the HKSV camera helpers.

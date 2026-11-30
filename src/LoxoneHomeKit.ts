@@ -2,6 +2,7 @@ import { AccessoryNameRegistry } from './AccessoryNameRegistry';
 import { LoxoneBindingCoordinator } from './binding/LoxoneBindingCoordinator';
 import type { Hap, HomeKitHost, HostLogger, LoxoneHomeKitConfig } from './HomeKitHost';
 import type { HomeKitOverview } from './HomeKitOverview';
+import { IntercomBinder, intercomSettings } from './intercom';
 
 /**
  * The Loxone ⇄ HomeKit core: connects to the Miniserver via loxone-ts-client (the
@@ -15,6 +16,8 @@ export class LoxoneHomeKit {
   public readonly Characteristic: Hap['Characteristic'];
   public readonly log: HostLogger;
   public readonly config: LoxoneHomeKitConfig;
+  /** Binds Intercoms/IntercomV2s; the intercom sees only the context it is given here. */
+  public readonly intercom: IntercomBinder;
 
   private readonly nameRegistry = new AccessoryNameRegistry();
   private readonly bindingCoordinator: LoxoneBindingCoordinator;
@@ -26,6 +29,13 @@ export class LoxoneHomeKit {
     this.log = host.log;
     this.config = host.config;
     this.bindingCoordinator = new LoxoneBindingCoordinator(this);
+    this.intercom = new IntercomBinder({
+      hap: host.hap,
+      log: host.log,
+      settings: intercomSettings(host.config),
+      communicationToken: () => this.bindingCoordinator.token,
+      onShutdown: (listener) => host.onShutdown(listener),
+    });
   }
 
   /** Connects to the Miniserver and binds every control (call once the host's cache is restored). */
@@ -46,11 +56,6 @@ export class LoxoneHomeKit {
   /** Clean + unique + HAP-safe + UUID-stable name builder. */
   generateUniqueName(room: string, base: string, uuid?: string, isSubItem = false, prefixRoom = true): string {
     return this.nameRegistry.generate(room, base, uuid, isSubItem, prefixRoom);
-  }
-
-  /** The active Miniserver communication token (used by intercom talkback). */
-  getCommunicationToken(): string | undefined {
-    return this.bindingCoordinator.token;
   }
 
   /** Miniserver temperature display unit (0 = Celsius, 1 = Fahrenheit), for the thermostat binding. */
