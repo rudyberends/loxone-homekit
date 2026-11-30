@@ -1,11 +1,11 @@
-import { createPublicKey, KeyObject } from 'crypto';
+import { createPublicKey, KeyObject, X509Certificate } from 'crypto';
 
 /**
- * Pure RSA public-key parsing extracted from LoxoneTalkbackSession.
+ * RSA public-key parsing for the intercom's signalling handshake.
  *
- * The Loxone intercom signaling challenge can deliver its RSA public key in
- * several encodings: JWK modulus/exponent components, PEM/SPKI text, a JSON JWK,
- * or raw hex/base64 DER (SPKI or PKCS#1). These helpers normalise all of them
+ * The challenge can deliver the intercom's RSA public key in several encodings:
+ * PEM (a public key, or the certificate that carries it), hex modulus/exponent
+ * components, a JSON JWK, or raw hex/base64 DER (SPKI or PKCS#1). These helpers normalise all of them
  * into a Node KeyObject and are pure, so they can be unit-tested without a live
  * signaling session.
  */
@@ -16,21 +16,22 @@ export function createRsaPublicKey(
 ): KeyObject {
   const errors: string[] = [];
 
-  if (modulus && exponent) {
-    try {
-      return createRsaPublicKeyFromComponents(modulus, exponent);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      errors.push(`components: ${message}`);
-    }
-  }
-
+  // The key in full (PEM, or the certificate that carries it) leaves nothing to guess.
   if (fullPublicKey) {
     try {
       return createRsaPublicKeyFromText(fullPublicKey);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       errors.push(`fullPublicKey: ${message}`);
+    }
+  }
+
+  if (modulus && exponent) {
+    try {
+      return createRsaPublicKeyFromComponents(modulus, exponent);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      errors.push(`components: ${message}`);
     }
   }
 
@@ -60,10 +61,10 @@ function createRsaPublicKeyFromText(fullPublicKey: string): KeyObject {
     throw new Error('empty public key');
   }
 
-  if (
-    trimmed.includes('-----BEGIN PUBLIC KEY-----')
-    || trimmed.includes('-----BEGIN RSA PUBLIC KEY-----')
-  ) {
+  if (trimmed.includes('-----BEGIN CERTIFICATE-----')) {
+    return new X509Certificate(trimmed).publicKey;
+  }
+  if (trimmed.includes('-----BEGIN ')) {
     return createPublicKey(trimmed);
   }
 
@@ -104,10 +105,7 @@ function bigIntValueToBase64Url(value: string): string {
     throw new Error('empty RSA component');
   }
 
-  if (/^[0-9]+$/.test(trimmed)) {
-    return bufferToBase64Url(bigIntToBuffer(BigInt(trimmed)));
-  }
-
+  // The intercom sends its modulus and exponent as hex: "10001" is 65537, not ten thousand and one.
   if (/^[a-fA-F0-9]+$/.test(trimmed)) {
     return hexToBase64Url(trimmed);
   }
@@ -156,14 +154,6 @@ function decodeBase64Like(value: string): Buffer {
   }
 
   return decoded;
-}
-
-function bigIntToBuffer(value: bigint): Buffer {
-  if (value < BigInt(0)) {
-    throw new Error('negative RSA component');
-  }
-  const hex = value.toString(16);
-  return Buffer.from(hex.length % 2 === 0 ? hex : `0${hex}`, 'hex');
 }
 
 function bufferToBase64Url(buffer: Buffer): string {

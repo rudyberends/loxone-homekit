@@ -17,7 +17,7 @@ This package has one product boundary: Loxone <-> HomeKit. It is the core behind
 | Complex binders | `binding/binders/*` | Imperative wiring for controls that are not a simple table: `nfcCodeTouch`, `irrigation`, `color`. | Generic command/state rules where a table suffices. |
 | Per-room publishing | `RoomBridgePublisher` | One HAP `Bridge` per room, deterministic pairing identity, and the manifest the config UI reads. | Loxone semantics. |
 | Naming | `AccessoryNameRegistry` | Clean, unique, HAP-safe, UUID-stable accessory names. | — |
-| Intercom | `intercom/*` (entry: `intercom/index.ts`) | Intercom/IntercomV2 binding, camera streaming, HKSV recording + prebuffer, doorbell, motion, WebRTC talkback. | The core: it sees only its `IntercomContext`. |
+| Intercom | `intercom/*` (entry: `intercom/index.ts`) | Intercom/IntercomV2 binding, camera streaming, HKSV recording + prebuffer, doorbell, motion, WebRTC audio. | The core: it sees only its `IntercomContext`. |
 
 ## Command And State Rules
 
@@ -27,7 +27,7 @@ This package has one product boundary: Loxone <-> HomeKit. It is the core behind
 - Binders and tables must not reach into the raw `loxone-ts-client` client/transport directly — go through the control handle.
 - HomeKit service code must not talk to the transport directly.
 - Nothing in this package imports `homebridge`. hap-nodejs is imported for types only (a peer dependency); HAP comes at runtime from `HomeKitHost.hap`, so services and characteristics belong to the host's HAP instance.
-- The media path's heavy dependencies are optional peers: `@homebridge/camera-utils` (with ffmpeg) is loaded when a camera streams, `@roamhq/wrtc` when talkback starts.
+- The media path's heavy dependencies are optional peers: `@homebridge/camera-utils` (with ffmpeg) is loaded when a camera streams or records, `@roamhq/wrtc` when an intercom's audio is first opened.
 
 ## Transport Boundary
 
@@ -46,8 +46,26 @@ Intercom and IntercomV2 are intentionally a separate bounded context. They inclu
 | `intercom/index.ts` | The only entry point for the rest of the package. |
 | `intercom/IntercomContext.ts` | What the intercom gets from the core: HAP, log, its settings, the Miniserver token. |
 | `intercom/IntercomBinder.ts` | Binding an Intercom/IntercomV2 onto its accessory: doorbell, door-release switches, camera, motion. |
-| `intercom/services/*` | Camera, doorbell and snapshot-motion services. |
-| `intercom/hksv/*` | Streaming, HKSV recording + prebuffer, Loxone WebRTC talkback. |
+| `intercom/services/*` | The camera (the HomeKit doorbell controller and what it shares), the doorbell service, snapshot motion. |
+| `intercom/media/*` | The one connection to the camera (`MjpegSource`), the constant-rate feed to an encoder (`FramePump`), the audio clock (`PcmClock`), ffmpeg processes, and the pure splitters for JPEG and fragmented MP4. |
+| `intercom/hksv/*` | Live streaming and snapshots (`StreamingDelegate`), HKSV recording (`RecordingDelegate`). |
+| `intercom/webrtc/*` | A Loxone Intercom (Gen 2)'s audio: signalling (`IntercomSignaling`), one call (`IntercomCall`), and the call shared by all who listen (`IntercomAudio`). |
+
+### How the media flows
+
+```text
+intercom ──MJPEG/HTTP──▶ MjpegSource ──┬─▶ FramePump ─▶ ffmpeg (H.264/SRTP) ─▶ HomeKit live view   (per viewer)
+   (one connection,        │ history   ├─▶ FramePump ─▶ ffmpeg (fMP4) ───────▶ HomeKit Secure Video (per event)
+    while needed)          │ = prebuffer├─▶ snapshot (the latest JPEG)
+                           │           └─▶ snapshot motion (JPEG sizes, once a second)
+intercom ◀──WebRTC, G.711──▶ IntercomAudio ──mic PCM──▶ PcmClock ─▶ ffmpeg (AAC-ELD/Opus │ AAC-LC)
+   (one call, while needed)        ▲──speaker PCM── ffmpeg ◀── HomeKit talkback
+```
+
+- **One connection, nothing encoded at rest.** The intercom sends JPEGs, so every picture is a key frame. The HKSV prebuffer is the last seconds of JPEGs in memory, not a running encoder: a recording encodes them and the live ones after them in one ffmpeg, with the configuration HomeKit selected, and the first fragment is there within a second or so. Live viewers, recordings, snapshots and snapshot motion all read the same connection, which is open only while one of them holds it.
+- **The wall clock is the media clock.** `FramePump` writes frame `n` as the picture of `start + n / fps`, repeating or leaving out camera frames as needed; `PcmClock` pads silence where the microphone has none (the prebuffer, the call still connecting). Sound and picture therefore stay in step, and a fragment is exactly as long as its key frame interval.
+- **HKSV by the contract.** The motion sensor is given to the controller (`sensors.motion`), which links it to the recording management and switches it with the camera; the Doorbell service is the accessory's primary one. A recording yields the initialization segment, then one `moof`+`mdat` per key frame interval; it ends when HomeKit closes it, and a stream that cannot go on is ended with a last packet that is not empty (hap-nodejs before 2.3.1 sends nothing for an empty one). Audio is in a recording only while HomeKit's "recording audio" is on: the door's sound when `Advanced.RecordingAudio` is set, else silence.
+- **The intercom's audio is a call.** A Gen 2 has no listen-only mode: hearing its microphone means the call a Loxone app makes when its user taps the talk button (`call … "new"`, then `call … "add_audio"`; G.711 at 8 kHz both ways; `callState` 1 meanwhile). `IntercomAudio` therefore opens it only while a viewer watches (or a recording with sound runs), shares it between them, and makes it again when it drops. The signalling authenticates with the Miniserver token (`IntercomContext.communicationToken`); see `IntercomSignaling` for the handshake.
 
 The rules, checked by `test/boundaries.test.js`:
 

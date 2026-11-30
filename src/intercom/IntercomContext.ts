@@ -20,9 +20,20 @@ export interface IntercomSettings {
   readonly password: string;
   /** HomeKit Secure Video recording, plus snapshot motion where no native motion sensor exists. */
   readonly enableHKSV: boolean;
+  /**
+   * Sound: a Loxone Intercom (Gen 2)'s microphone in live view and HomeKit's talkback
+   * to its speaker; for another camera, talkback through {@link twoWayAudioOutputArgs}.
+   */
   readonly enableTwoWayAudio: boolean;
   /** FFmpeg output args for two-way audio to a third-party camera. */
   readonly twoWayAudioOutputArgs?: string;
+  /**
+   * HKSV recordings carry the door's sound (a Loxone Intercom Gen 2 with two-way audio on).
+   * Each recording then opens a call to the intercom; off, recordings have a silent track.
+   */
+  readonly recordAudio: boolean;
+  /** The ffmpeg to run, when not the one @homebridge/camera-utils brings. */
+  readonly ffmpegPath?: string;
   /** A snapshot-motion event also rings the doorbell. */
   readonly motionTriggersDoorbell: boolean;
   /** Bytes of a snapshot that are JPEG header, left out when comparing snapshot sizes. */
@@ -38,6 +49,8 @@ export function intercomSettings(config: LoxoneHomeKitConfig): IntercomSettings 
     enableHKSV: Boolean(config.enableHKSV),
     enableTwoWayAudio: Boolean(advanced.EnableTwoWayAudio),
     twoWayAudioOutputArgs: advanced.TwoWayAudioOutputArgs || undefined,
+    recordAudio: Boolean(advanced.RecordingAudio),
+    ffmpegPath: advanced.FfmpegPath || undefined,
     motionTriggersDoorbell: Boolean(advanced.MotionTriggersDoorbell),
     jpegHeaderSize: advanced.JpegHeaderSize ?? 623,
   };

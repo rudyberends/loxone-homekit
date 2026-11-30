@@ -1,23 +1,25 @@
-import type { IntercomContext } from '../IntercomContext';
-import { streamingDelegate } from '../hksv/StreamingDelegate';
-import { get as httpGet } from 'http';
-import { get as httpsGet } from 'https';
+import type { CameraControllerOptions, DoorbellController, Service } from 'hap-nodejs';
 import type { HomeKitAccessory } from '../../HomeKitHost';
+import { extractHost, tokenizeFfmpegArgs } from '../hksv/ffmpegArgs';
+import { PREBUFFER_MS, RecordingDelegate } from '../hksv/RecordingDelegate';
+import { StreamingDelegate } from '../hksv/StreamingDelegate';
+import type { IntercomContext } from '../IntercomContext';
+import { ffmpegPath } from '../media/Ffmpeg';
+import { MjpegSource } from '../media/MjpegSource';
+import { IntercomAudio } from '../webrtc/IntercomAudio';
 
 export type TwoWayAudioTemplateVars = Record<string, string>;
-export type TwoWayAudioContext = {
-  mode?: 'loxone-intercom-v2';
-  signalingBaseUrl?: string;
-};
 
-/** Where a camera's video comes from. */
+/** Where a camera's video comes from, and how its intercom is reached for audio. */
 export interface CameraSource {
   streamUrl: string;
   snapshotUrl?: string;
   /** Basic auth as base64 `user:pass` ('' for none). */
   auth: string;
+  /** What `{audio_host}` and the like stand for in the configured talkback arguments (an Intercom's SIP details). */
   twoWayVars?: TwoWayAudioTemplateVars;
-  twoWayContext?: TwoWayAudioContext;
+  /** A Loxone Intercom (Gen 2)'s own address (`http://192.168.1.201`): its audio is reached there, over WebRTC. */
+  intercomUrl?: string;
 }
 
 /** Whether two sources differ (a changed address, credentials or two-way target). */
@@ -25,131 +27,192 @@ function sameSource(a: CameraSource, b: CameraSource): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+/** The services of the accessory the camera works with. */
+export interface CameraServices {
+  /** The accessory's Doorbell service: the camera is a video doorbell. */
+  doorbell: Service;
+  /** The motion sensor that triggers HKSV recordings, when there is one. */
+  motion?: Service;
+}
+
 /**
- * CameraService wraps the HKSV streamingDelegate and exposes
- * HomeKit-compatible MJPEG streaming and snapshot functionality.
+ * An intercom's camera in HomeKit: live view with sound and talkback, snapshots, and
+ * HomeKit Secure Video. It owns the one connection to the camera ({@link MjpegSource})
+ * and the one call to the intercom ({@link IntercomAudio}) that all of those share,
+ * and the HomeKit controller in front of them.
  */
 export class CameraService {
-  private readonly context: IntercomContext;
-  private readonly accessory: HomeKitAccessory;
+  /** The camera's shared stream: snapshot motion reads it too. */
+  readonly video: MjpegSource;
+  readonly controller: DoorbellController;
+  readonly streaming: StreamingDelegate;
+  readonly recording?: RecordingDelegate;
+  readonly audio?: IntercomAudio;
+
   private source: CameraSource;
 
-  private streamingDelegate!: streamingDelegate;
-
-  constructor(context: IntercomContext, accessory: HomeKitAccessory, source: CameraSource) {
-    this.context = context;
-    this.accessory = accessory;
+  constructor(
+    private readonly context: IntercomContext,
+    private readonly accessory: HomeKitAccessory,
+    source: CameraSource,
+    services: CameraServices,
+  ) {
+    const { hap, log, settings } = context;
+    const label = `[${accessory.displayName}]`;
+    const ffmpeg = (): string => ffmpegPath(settings.ffmpegPath);
     this.source = { ...source };
 
-    this.setupService();
+    this.video = new MjpegSource({ log, label, location: { url: source.streamUrl, auth: source.auth }, ffmpeg });
+
+    // Sound: a Loxone Intercom (Gen 2) has its own, both ways; any other camera only talkback, where configured.
+    const talkbackArguments = settings.twoWayAudioOutputArgs;
+    if (settings.enableTwoWayAudio && source.intercomUrl) {
+      this.audio = new IntercomAudio({
+        log,
+        label,
+        baseUrl: () => this.source.intercomUrl,
+        username: settings.username,
+        token: () => context.communicationToken(),
+      });
+      log.info(`${label} Sound and talkback through the intercom (WebRTC).`);
+    } else if (settings.enableTwoWayAudio && talkbackArguments) {
+      log.info(`${label} Talkback through the configured ffmpeg arguments.`);
+    } else if (settings.enableTwoWayAudio) {
+      log.warn(`${label} Two-way audio is on, but this camera has none of its own: set Advanced.TwoWayAudioOutputArgs for it.`);
+    }
+    const customTalkback = !this.audio && settings.enableTwoWayAudio && talkbackArguments ? talkbackArguments : undefined;
+
+    this.streaming = new StreamingDelegate({
+      hap,
+      log,
+      label,
+      source: this.video,
+      audio: this.audio,
+      talkbackArguments: customTalkback ? () => this.talkbackArguments(customTalkback) : undefined,
+      snapshot: () => ({ url: this.source.snapshotUrl, auth: this.source.auth }),
+      ffmpeg,
+    });
+
+    if (settings.enableHKSV) {
+      this.recording = new RecordingDelegate({
+        hap,
+        log,
+        label,
+        source: this.video,
+        audio: settings.recordAudio ? this.audio : undefined,
+        ffmpeg,
+        audioActive: () => this.recordingAudioActive(),
+      });
+    }
+
+    this.controller = new hap.DoorbellController(this.controllerOptions(services, Boolean(this.audio || customTalkback)));
+    this.streaming.controller = this.controller;
+    accessory.configureController(this.controller);
+    log.info(`${label} Camera at ${source.streamUrl}; HomeKit Secure Video ${this.recording ? 'on' : 'off'}.`);
   }
 
   /**
-   * Points the camera at a new source (the intercom got a new address, say). Streams
-   * that run keep their source; the next one, and the HKSV prebuffer, take the new one.
+   * Points the camera at a new source (the intercom got a new address, say): the shared
+   * stream moves there, and with it the prebuffer and every stream that runs.
    * Returns whether anything changed.
    */
-  public update(source: CameraSource): boolean {
+  update(source: CameraSource): boolean {
     if (sameSource(this.source, source)) {
       return false;
     }
     this.source = { ...source };
-    this.streamingDelegate.updateSource(this.source);
+    this.video.setLocation({ url: source.streamUrl, auth: source.auth });
     return true;
   }
 
-  /**
-   * Instantiates the HKSV streaming delegate and registers
-   * the controller with HomeKit.
-   */
-  private setupService(): void {
-    this.streamingDelegate = new streamingDelegate(this.context, this.source, this.accessory.displayName);
-
-    this.accessory.configureController(this.streamingDelegate.controller);
+  /** The source the camera reads now. */
+  get current(): Readonly<CameraSource> {
+    return this.source;
   }
 
-  /** Ends the camera's streams, talkback and recordings for good. */
-  public dispose(): void {
-    this.streamingDelegate.dispose();
+  /** Ends the camera's streams, call and recordings for good. */
+  dispose(): void {
+    this.streaming.dispose();
+    this.recording?.dispose();
+    this.audio?.dispose();
+    this.video.dispose();
   }
 
-  /**
-   * Retrieves a JPEG snapshot from the streaming delegate.
-   * Used by HomeKit and snapshot-based motion detection.
-   */
-  public async getSnapshot(useCache = true): Promise<Buffer | null> {
-    return this.streamingDelegate.getSnapshot(useCache);
-  }
-
-  /**
-   * Attempts to obtain only the snapshot file size via Content-Length.
-   * This avoids downloading full JPEGs for motion detection.
-   *
-   * Returns:
-   *  - size in bytes
-   *  - null if no snapshot URL or no Content-Length available
-   */
-  public async getSnapshotSize(): Promise<number | null> {
-    const url = this.source.snapshotUrl;
-    if (!url) {
-      return null; // e.g., Intercom V2
-    }
-
-    return new Promise((resolve) => {
-      const headers: Record<string, string> = {};
-      if (this.source.auth) {
-        headers.Authorization = `Basic ${this.source.auth}`;
+  /** Whether HomeKit wants sound in recordings (off until it says so). */
+  recordingAudioActive(): boolean {
+    // hap-nodejs keeps it on the recording management service (its documentation names the operating mode service).
+    const RecordingAudioActive = this.context.hap.Characteristic.RecordingAudioActive;
+    const management = this.controller.recordingManagement;
+    for (const service of [management?.recordingManagementService, management?.operatingModeService]) {
+      if (service?.testCharacteristic(RecordingAudioActive)) {
+        return Boolean(service.getCharacteristic(RecordingAudioActive).value);
       }
+    }
+    return false;
+  }
 
-      const requestFn = url.startsWith('https://') ? httpsGet : httpGet;
-      const request = requestFn(
-        url,
-        {
-          timeout: 3000,
-          headers,
+  private talkbackArguments(template: string): string[] {
+    const host = extractHost(this.source.streamUrl) ?? '';
+    let expanded = template.replace(/{camera_host}/g, host).replace(/{stream_url}/g, this.source.streamUrl);
+    for (const [key, value] of Object.entries(this.source.twoWayVars ?? {})) {
+      expanded = expanded.split(`{${key}}`).join(value);
+    }
+    return tokenizeFfmpegArgs(expanded);
+  }
+
+  /**
+   * What HomeKit is told the camera can do. These lists are part of what HomeKit stores
+   * with the camera: changing them makes it select its recording configuration anew.
+   */
+  private controllerOptions(
+    services: CameraServices,
+    twoWayAudio: boolean,
+  ): CameraControllerOptions & { externalDoorbellService: Service } {
+    const hap = this.context.hap;
+    const resolutions: [number, number, number][] = [
+      [320, 180, 30],
+      [320, 240, 15], // Apple Watch
+      [320, 240, 30],
+      [480, 270, 30],
+      [480, 360, 30],
+      [640, 360, 30],
+      [640, 480, 30],
+      [1024, 768, 30],
+      [1280, 720, 30],
+    ];
+    const profiles = [hap.H264Profile.BASELINE, hap.H264Profile.MAIN, hap.H264Profile.HIGH];
+    const levels = [hap.H264Level.LEVEL3_1, hap.H264Level.LEVEL3_2, hap.H264Level.LEVEL4_0];
+
+    return {
+      cameraStreamCount: 5,
+      delegate: this.streaming,
+      externalDoorbellService: services.doorbell,
+      streamingOptions: {
+        supportedCryptoSuites: [hap.SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
+        video: { codec: { profiles, levels }, resolutions },
+        audio: {
+          twoWayAudio,
+          codecs: [
+            { type: hap.AudioStreamingCodecType.AAC_ELD, samplerate: hap.AudioStreamingSamplerate.KHZ_16 },
+            { type: hap.AudioStreamingCodecType.OPUS, samplerate: hap.AudioStreamingSamplerate.KHZ_24 },
+          ],
         },
-        (response) => {
-          // Always destroy connection immediately (no body needed)
-          response.destroy();
-
-          if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
-            this.context.log.debug(
-              `[${this.accessory.displayName}] SnapshotSize status ${response.statusCode ?? 'unknown'}.`,
-            );
-            return resolve(null);
-          }
-
-          const contentLengthHeader = response.headers['content-length'];
-          const header = Array.isArray(contentLengthHeader)
-            ? contentLengthHeader[0]
-            : contentLengthHeader;
-
-          if (!header) {
-            this.context.log.debug(`[${this.accessory.displayName}] No Content-Length header present.`);
-            return resolve(null);
-          }
-
-          const size = Number(header);
-          if (Number.isFinite(size) && size > 0) {
-            this.context.log.debug(`[${this.accessory.displayName}] Content-Length: ${size} bytes`);
-            return resolve(size);
-          }
-
-          this.context.log.debug(`[${this.accessory.displayName}] Invalid Content-Length header: ${header}`);
-          resolve(null);
+      },
+      ...(this.recording ? {
+        recording: {
+          delegate: this.recording,
+          options: {
+            // Motion comes with the linked sensor and the doorbell with the controller; named here too, as before.
+            overrideEventTriggerOptions: [hap.EventTriggerOption.MOTION, hap.EventTriggerOption.DOORBELL],
+            prebufferLength: PREBUFFER_MS,
+            mediaContainerConfiguration: [{ type: hap.MediaContainerType.FRAGMENTED_MP4, fragmentLength: 4000 }],
+            video: { type: hap.VideoCodecType.H264, parameters: { profiles, levels }, resolutions },
+            audio: { codecs: [{ type: hap.AudioRecordingCodecType.AAC_LC, samplerate: hap.AudioRecordingSamplerate.KHZ_32 }] },
+          },
         },
-      );
-
-      request.on('error', (err) => {
-        this.context.log.debug(`[${this.accessory.displayName}] SnapshotSize error: ${err.message}`);
-        resolve(null);
-      });
-
-      request.on('timeout', () => {
-        this.context.log.debug(`[${this.accessory.displayName}] SnapshotSize timeout`);
-        request.destroy();
-        resolve(null);
-      });
-    });
+      } : {}),
+      // Linked to the recording management: this is the sensor HomeKit records on, and switches off with the camera.
+      ...(services.motion ? { sensors: { motion: services.motion } } : {}),
+    };
   }
 }

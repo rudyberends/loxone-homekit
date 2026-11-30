@@ -1,15 +1,26 @@
-import { Service } from 'hap-nodejs';
+import type { Service } from 'hap-nodejs';
 import type { IntercomContext } from '../IntercomContext';
-import { CameraService } from './Camera';
+import type { MjpegSource, VideoFrame } from '../media/MjpegSource';
 import type { HomeKitAccessory } from '../../HomeKitHost';
 
+/** Motion as a camera without a motion sensor of its own can tell it: from its pictures. */
+export interface MotionEvents {
+  /** Motion began. */
+  onMotion?: () => void;
+}
+
 /**
- * CameraMotionSensor performs motion detection by analyzing
- * changes in JPEG snapshot size over time. Standalone camera-side glue.
+ * Tells motion from how much the camera's JPEGs change in size: a picture that
+ * changes compresses differently. It reads the sizes off the camera's one shared
+ * stream ({@link MjpegSource}), once a second, so it costs no request and no decoding.
+ *
+ * The sensor watches only while HomeKit has the camera on (the `StatusActive`
+ * characteristic, which hap-nodejs keeps in step with "HomeKit Camera Active").
  */
 export class CameraMotionSensor {
-  private service?: Service;
-  private readonly intervalMs = 1000;
+  readonly service: Service;
+
+  private readonly sampleMs = 1000;
   private readonly minThreshold = 0.04;
   private readonly maxThreshold = 0.30;
   private readonly minDeltaBytes = 1500;
@@ -19,158 +30,105 @@ export class CameraMotionSensor {
   private readonly minimumHistory = 5;
   private readonly jpegHeaderSize: number;
 
-  private snapshotHistory: number[] = [];
-  private snapshotFailures = 0;
+  private history: number[] = [];
+  private lastSample = 0;
   private lastTrigger = 0;
+  private detected = false;
 
-  private loopTimer?: NodeJS.Timeout;
   private resetTimer?: NodeJS.Timeout;
-  private polling = false;
-  private shuttingDown = false;
-
-  private state = { MotionDetected: false };
+  private activeTimer?: NodeJS.Timeout;
+  private release?: () => void;
+  private stopFrames?: () => void;
+  private disposed = false;
 
   constructor(
     private readonly context: IntercomContext,
     private readonly accessory: HomeKitAccessory,
-    private readonly camera: CameraService,
-    private readonly doorbellService?: { triggerDoorbell: () => void },
+    private readonly source: MjpegSource,
+    private readonly events: MotionEvents = {},
   ) {
     this.jpegHeaderSize = context.settings.jpegHeaderSize;
 
-    this.setupService();
-    this.startPolling();
+    const { Service, Characteristic } = context.hap;
+    this.service = accessory.getService(Service.MotionSensor) ?? accessory.addService(Service.MotionSensor);
+    this.service.getCharacteristic(Characteristic.MotionDetected).onGet(() => this.detected);
+
+    this.watch();
+    // The camera controller adds StatusActive when it is configured, after this constructor: look then.
+    this.activeTimer = setInterval(() => this.watch(), 5000);
+    this.activeTimer.unref();
   }
 
-  /** Stops polling for good (the accessory is gone, or the host stops). */
-  public dispose(): void {
-    this.shuttingDown = true;
-    if (this.loopTimer) {
-      clearTimeout(this.loopTimer);
-      this.loopTimer = undefined;
+  /** Whether the sensor is taking pictures off the stream right now. */
+  get watching(): boolean {
+    return this.release !== undefined;
+  }
+
+  /** Stops for good (the accessory is gone, or the host stops). */
+  dispose(): void {
+    this.disposed = true;
+    if (this.activeTimer) {
+      clearInterval(this.activeTimer);
+      this.activeTimer = undefined;
     }
     if (this.resetTimer) {
       clearTimeout(this.resetTimer);
       this.resetTimer = undefined;
     }
-    this.context.log.debug(`[${this.accessory.displayName}] Motion detection stopped`);
+    this.unwatch();
   }
 
-  public setupService(): void {
-    this.service =
-      this.accessory.getService(this.context.hap.Service.MotionSensor) ||
-      this.accessory.addService(this.context.hap.Service.MotionSensor);
-
-    this.service
-      .getCharacteristic(this.context.hap.Characteristic.MotionDetected)
-      .onGet(() => this.state.MotionDetected);
-  }
-
-  // --------------------------------------------------------------------------
-  // POLLING LOOP
-  // --------------------------------------------------------------------------
-
-  private startPolling(): void {
-    this.scheduleNextPoll(0);
-  }
-
-  private scheduleNextPoll(delayMs: number): void {
-    if (this.shuttingDown) {
+  /** Watches the stream while HomeKit has the camera on, and lets go of it while it is off. */
+  private watch(): void {
+    if (this.disposed) {
       return;
     }
-
-    if (this.loopTimer) {
-      clearTimeout(this.loopTimer);
+    const StatusActive = this.context.hap.Characteristic.StatusActive;
+    const active = !this.service.testCharacteristic(StatusActive) || this.service.getCharacteristic(StatusActive).value !== false;
+    if (active && !this.release) {
+      this.release = this.source.hold();
+      this.stopFrames = this.source.onFrame((frame) => this.sample(frame));
+    } else if (!active && this.release) {
+      this.unwatch();
+      this.history = [];
     }
-
-    this.loopTimer = setTimeout(() => {
-      void this.pollOnce();
-    }, delayMs);
   }
 
-  private async pollOnce(): Promise<void> {
-    if (this.shuttingDown || this.polling) {
+  private unwatch(): void {
+    this.stopFrames?.();
+    this.stopFrames = undefined;
+    this.release?.();
+    this.release = undefined;
+  }
+
+  private sample(frame: VideoFrame): void {
+    if (frame.time - this.lastSample < this.sampleMs) {
       return;
     }
+    // A gap (the stream was reconnected): what was learnt before no longer compares.
+    if (frame.time - this.lastSample > this.sampleMs * 10) {
+      this.history = [];
+    }
+    this.lastSample = frame.time;
 
-    this.polling = true;
-    let nextDelay = this.intervalMs;
-
-    try {
-      const size = await this.readSnapshotSize();
-
-      if (size !== null) {
-        this.snapshotFailures = 0;
-        const now = Date.now();
-
-        if (this.evaluateMotion(size, now)) {
-          this.triggerMotion(now);
-        }
-      } else {
-        nextDelay = this.handleSnapshotFailure();
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.context.log.debug(`[${this.accessory.displayName}] Motion polling error: ${message}`);
-      nextDelay = this.handleSnapshotFailure();
-    } finally {
-      this.polling = false;
-      this.scheduleNextPoll(nextDelay);
+    if (this.evaluate(Math.max(0, frame.jpeg.length - this.jpegHeaderSize), frame.time)) {
+      this.trigger(frame.time);
     }
   }
 
-  // --------------------------------------------------------------------------
-  // SNAPSHOT SIZE HANDLING
-  // --------------------------------------------------------------------------
-
-  private async readSnapshotSize(): Promise<number | null> {
-    const headerSize = this.jpegHeaderSize;
-
-    // 1. Fast path: content-length header
-    const headerSizeResult = await this.camera.getSnapshotSize();
-    if (headerSizeResult !== null) {
-      return Math.max(0, headerSizeResult - headerSize);
+  private evaluate(current: number, now: number): boolean {
+    this.history.push(current);
+    if (this.history.length > this.historyLimit) {
+      this.history.shift();
     }
-
-    // 2. Fallback: full image
-    const snapshot = await this.camera.getSnapshot(false);
-    if (!snapshot) {
-      return null;
-    }
-
-    return Math.max(0, snapshot.length - headerSize);
-  }
-
-  private handleSnapshotFailure(): number {
-    if (this.snapshotFailures < 3) {
-      this.context.log.warn(
-        `[${this.accessory.displayName}] Snapshot unavailable`,
-      );
-    }
-
-    this.snapshotFailures++;
-    return Math.min(this.intervalMs * 2 ** this.snapshotFailures, 60000);
-  }
-
-  // --------------------------------------------------------------------------
-  // MOTION ANALYSIS
-  // --------------------------------------------------------------------------
-
-  private evaluateMotion(current: number, now: number): boolean {
-    this.snapshotHistory.push(current);
-    if (this.snapshotHistory.length > this.historyLimit) {
-      this.snapshotHistory.shift();
-    }
-
-    if (this.snapshotHistory.length < this.minimumHistory) {
+    if (this.history.length < this.minimumHistory) {
       return false;
     }
 
-    const baseline = this.median(this.snapshotHistory.slice(0, -1));
+    const baseline = median(this.history.slice(0, -1));
     if (baseline <= 0) {
       return false;
     }
-
     const deltaAbs = Math.abs(current - baseline);
     const deltaRel = deltaAbs / baseline;
 
@@ -182,68 +140,41 @@ export class CameraMotionSensor {
     );
   }
 
-  private triggerMotion(now: number): void {
-    if (!this.state.MotionDetected) {
+  private trigger(now: number): void {
+    if (!this.detected) {
       this.context.log.info(`[${this.accessory.displayName}] Motion detected`);
-      this.state.MotionDetected = true;
-
-      this.service?.updateCharacteristic(
-        this.context.hap.Characteristic.MotionDetected,
-        true,
-      );
-      this.triggerDoorbellFromMotion();
+      this.detected = true;
+      this.service.updateCharacteristic(this.context.hap.Characteristic.MotionDetected, true);
+      try {
+        this.events.onMotion?.();
+      } catch (error) {
+        this.context.log.warn(`[${this.accessory.displayName}] Motion handler failed: ${(error as Error).message}`);
+      }
     }
 
     if (this.resetTimer) {
       clearTimeout(this.resetTimer);
     }
-    this.resetTimer = setTimeout(() => this.resetMotion(), this.resetTimeout);
-
+    this.resetTimer = setTimeout(() => this.reset(), this.resetTimeout);
     this.lastTrigger = now;
   }
 
-  private triggerDoorbellFromMotion(): void {
-    if (!this.context.settings.motionTriggersDoorbell) {
-      return;
-    }
-
-    try {
-      this.doorbellService?.triggerDoorbell();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.context.log.warn(`[${this.accessory.displayName}] Failed to trigger doorbell from motion: ${message}`);
-    }
-  }
-
-  private resetMotion(): void {
-    if (!this.state.MotionDetected) {
-      return;
-    }
-
-    this.context.log.info(`[${this.accessory.displayName}] Motion ended`);
-    this.state.MotionDetected = false;
-
-    this.service?.updateCharacteristic(
-      this.context.hap.Characteristic.MotionDetected,
-      false,
-    );
-
+  private reset(): void {
     this.resetTimer = undefined;
-  }
-
-  // --------------------------------------------------------------------------
-  // UTILITIES
-  // --------------------------------------------------------------------------
-
-  private median(values: number[]): number {
-    if (!values.length) {
-      return 0;
+    if (!this.detected) {
+      return;
     }
-    const sorted = values.slice().sort((a, b) => a - b);
-    const mid = sorted.length >> 1;
-    return sorted.length & 1
-      ? sorted[mid]
-      : (sorted[mid - 1] + sorted[mid]) / 2;
+    this.context.log.info(`[${this.accessory.displayName}] Motion ended`);
+    this.detected = false;
+    this.service.updateCharacteristic(this.context.hap.Characteristic.MotionDetected, false);
   }
+}
 
+function median(values: number[]): number {
+  if (!values.length) {
+    return 0;
+  }
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length & 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }

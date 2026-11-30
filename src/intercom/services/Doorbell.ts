@@ -3,32 +3,27 @@ import type { IntercomContext } from '../IntercomContext';
 import type { HomeKitAccessory } from '../../HomeKitHost';
 
 /**
- * A standalone HomeKit Doorbell service. `triggerDoorbell()` fires a single-press
- * ProgrammableSwitchEvent (called by the intercom binder on the `bell` state and
- * by snapshot motion). Kept as camera-side glue — driven by the binding engine.
+ * The accessory's Doorbell service, its primary one (HomeKit shows a video doorbell
+ * only then). `ring()` is a single press: called on the intercom's `bell` state, and
+ * by snapshot motion where that is configured to ring.
  */
 export class Doorbell {
-  service?: Service;
-  private programmableSwitchEvent = 0;
+  readonly service: Service;
 
   constructor(
     private readonly context: IntercomContext,
     private readonly accessory: HomeKitAccessory,
   ) {
-    this.service =
-      this.accessory.getService(this.context.hap.Service.Doorbell) ??
-      this.accessory.addService(this.context.hap.Service.Doorbell);
-    this.service
-      .getCharacteristic(this.context.hap.Characteristic.ProgrammableSwitchEvent)
-      .onGet(() => this.programmableSwitchEvent);
+    const { Service, Characteristic } = context.hap;
+    this.service = accessory.getService(Service.Doorbell) ?? accessory.addService(Service.Doorbell);
+    this.service.setPrimaryService(true);
+    // A press is an event, not a state: read, it is "nothing pressed".
+    this.service.getCharacteristic(Characteristic.ProgrammableSwitchEvent).onGet(() => null);
   }
 
-  triggerDoorbell(): void {
-    this.context.log.info(`[${this.accessory.displayName}] 🔔 Doorbell event triggered`);
-    this.programmableSwitchEvent = this.context.hap.Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS;
-    this.service?.updateCharacteristic(
-      this.context.hap.Characteristic.ProgrammableSwitchEvent,
-      this.programmableSwitchEvent,
-    );
+  ring(): void {
+    this.context.log.info(`[${this.accessory.displayName}] The doorbell rings.`);
+    const event = this.context.hap.Characteristic.ProgrammableSwitchEvent;
+    this.service.updateCharacteristic(event, event.SINGLE_PRESS);
   }
 }

@@ -41,6 +41,24 @@ bridge per room), aliases, and the HKSV options. Besides those:
 | `roomBridgeSecret` | Mixed into the room bridges' usernames and setup codes, so they cannot be worked out from the room names. Keep it: a new secret means new bridges to pair. |
 | `excludedControls` | Loxone control UUIDs to leave out one by one; an accessory's `source` leaves out just that accessory (one lamp of a lighting controller, one mood). |
 
+## Intercom
+
+An Intercom or IntercomV2 becomes a HomeKit video doorbell: the bell rings it, its door-release
+outputs are switches, and its camera gives live view, snapshots and HomeKit Secure Video.
+
+| Option | Meaning |
+| --- | --- |
+| `enableHKSV` | HomeKit Secure Video: recordings with a 4 s prebuffer, triggered by the intercom's motion sensor, or else by motion told from the camera's pictures. |
+| `Advanced.EnableTwoWayAudio` | Sound. A Loxone Intercom (Gen 2): its microphone in live view and HomeKit's talk button to its speaker, over WebRTC. The intercom is in a call while somebody watches. Another camera: talkback through `Advanced.TwoWayAudioOutputArgs`. |
+| `Advanced.RecordingAudio` | Recordings carry the door's sound (Gen 2, with the above on). Each recording then opens a call to the intercom. Off: a silent track. |
+| `Advanced.MotionTriggersDoorbell` | Motion told from the pictures also rings the doorbell. |
+| `Advanced.JpegHeaderSize` | Bytes of a JPEG that are header, left out when comparing picture sizes for motion. |
+| `Advanced.FfmpegPath` | The ffmpeg to run, when not the one `@homebridge/camera-utils` brings. It needs `libx264`; live sound needs `libfdk_aac` (AAC-ELD) or `libopus`. |
+
+The camera is read over one MJPEG connection, shared by everything that needs pictures, and
+nothing is encoded while nobody watches and nothing is recorded: the HKSV prebuffer is kept as
+JPEGs. See [ARCHITECTURE.md](ARCHITECTURE.md#intercom-boundary).
+
 ## Overview
 
 `homekit.overview()` tells a host's UI what HomeKit gets, as of the last rebuild: the rooms, every
@@ -53,9 +71,9 @@ accessory (name, type, room, which bridge), the controls left out and why (`type
 | Package | Kind | Why |
 | --- | --- | --- |
 | `hap-nodejs` | optional peer (`>=0.11`) | Types only; the HAP instance comes from the host (Homebridge 2's `@homebridge/hap-nodejs` works too). |
-| `loxone-ts-client`, `ws` | dependency | Miniserver connection; intercom talkback signalling. |
-| `@homebridge/camera-utils` | optional peer | Intercom video (brings ffmpeg); loaded when a camera streams. |
-| `@roamhq/wrtc` | optional peer | Intercom two-way audio; loaded when talkback starts. |
+| `loxone-ts-client`, `ws` | dependency | Miniserver connection; intercom signalling. |
+| `@homebridge/camera-utils` | optional peer | Intercom video (brings ffmpeg); loaded when a camera streams or records. |
+| `@roamhq/wrtc` | optional peer | A Loxone Intercom (Gen 2)'s sound, both ways; loaded when its audio is first opened. |
 
 ## Architecture
 

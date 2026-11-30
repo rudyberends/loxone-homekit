@@ -1,654 +1,391 @@
-import {
+import type {
   CameraRecordingConfiguration,
   CameraRecordingDelegate,
-  H264Level,
-  H264Profile,
   HDSProtocolSpecificErrorReason,
   RecordingPacket,
 } from 'hap-nodejs';
-import { spawn, ChildProcess } from 'child_process';
-import { Server, AddressInfo } from 'net';
-import { Readable } from 'stream';
-import { once } from 'events';
-import { Buffer } from 'buffer';
-import { env } from 'process';
-import type { IntercomContext } from '../IntercomContext';
-import { PreBuffer, Mp4Session } from './Prebuffer';
 import type { Hap, HostLogger } from '../../HomeKitHost';
+import { ffmpegEncoders, FfmpegProcess } from '../media/Ffmpeg';
+import { Fmp4Segmenter } from '../media/fmp4';
+import { FramePump, MjpegSource } from '../media/MjpegSource';
+import { PCM_RATE, PcmClock } from '../media/pcm';
+import type { IntercomAudio, IntercomAudioLine } from '../webrtc/IntercomAudio';
 
-export interface MP4Atom {
-  header: Buffer;
-  length: number;
-  type: string;
-  data: Buffer;
+/** What HomeKit is told the camera keeps from before an event (hap-nodejs: at least 4000). */
+export const PREBUFFER_MS = 4000;
+/** Kept on top of the prebuffer, so a recording that starts a moment late still has all of it. */
+const PREBUFFER_MARGIN_MS = 1500;
+/** The first segment must come about this fast, or HomeKit gives up on the recording. */
+const FIRST_SEGMENT_TIMEOUT_MS = 8000;
+/** A recording nobody closes ends by itself. */
+const MAX_RECORDING_MS = 5 * 60 * 1000;
+
+export interface RecordingDelegateOptions {
+  hap: Hap;
+  log: HostLogger;
+  /** Leads each log line, e.g. `[Voordeur]`. */
+  label: string;
+  source: MjpegSource;
+  /** The intercom's audio, when recordings are to have the door's sound. Without it the track is silent. */
+  audio?: IntercomAudio;
+  ffmpeg: () => string;
+  /** Whether HomeKit wants sound in recordings right now (the RecordingAudioActive characteristic). */
+  audioActive: () => boolean;
 }
 
-export interface FFMpegFragmentedMP4Session {
-  generator: AsyncGenerator<MP4Atom>;
-  cp: ChildProcess;
+interface Recording {
+  streamId: number;
+  closed: boolean;
+  /** Wakes the generator: a segment arrived, ffmpeg ended, or the stream was closed. */
+  wake: () => void;
+  stop: () => void;
 }
-
-export const PREBUFFER_LENGTH = 4000;
 
 /**
- * FFmpeg stderr lines that are expected during normal HKSV start/stop (a recording
- * being torn down mid-fragment, the prebuffer pipe closing, a brief MJPEG hiccup).
- * These are logged at debug instead of as errors so the log isn't spammed.
+ * HomeKit Secure Video for a camera that sends JPEGs.
+ *
+ * While recording is on, the camera's shared stream is held open and its last seconds
+ * of JPEGs are kept: that is the prebuffer, and it costs no encoding. When HomeKit asks
+ * for a recording, one ffmpeg encodes those JPEGs and the live ones after them into
+ * fragmented MP4 with the configuration HomeKit selected: the initialization segment
+ * first, then a fragment per key frame interval, each starting on a key frame.
  */
-export const KNOWN_BENIGN_FFMPEG_ERROR =
-  // eslint-disable-next-line max-len
-  /moov atom not found|Cannot determine format of input stream|Broken pipe|Invalid data found when processing input|Error splitting the input into NAL units|Immediate exit requested|partial file|End of file/i;
-
-export async function listenServer(server: Server, log: HostLogger): Promise<number> {
-  let isListening = false;
-  while (!isListening) {
-    const port = 10000 + Math.round(Math.random() * 30000);
-    server.listen(port);
-    try {
-      await once(server, 'listening');
-      const address = server.address() as AddressInfo;
-      isListening = true;
-      return address.port;
-    } catch (e: unknown) {
-      log.error('Error while listening to the server:', e);
-    }
-  }
-  return 0;
-}
-
-export async function readLength(readable: Readable, length: number): Promise<Buffer> {
-  if (!length) {
-    return Buffer.alloc(0);
-  }
-  const ret = readable.read(length);
-  if (ret) {
-    return ret;
-  }
-  return new Promise((resolve, reject) => {
-    const r = () => {
-      const data = readable.read(length);
-      if (data) {
-        cleanup();
-        resolve(data);
-      }
-    };
-    const e = () => {
-      cleanup();
-      reject(new Error(`stream ended during read for minimum ${length} bytes`));
-    };
-    const c = () => {
-      cleanup();
-      reject(new Error(`stream closed during read for minimum ${length} bytes`));
-    };
-    const err = (error: Error) => {
-      cleanup();
-      reject(error);
-    };
-    const cleanup = () => {
-      readable.removeListener('readable', r);
-      readable.removeListener('end', e);
-      readable.removeListener('close', c);
-      readable.removeListener('error', err);
-    };
-    readable.on('readable', r);
-    readable.on('end', e);
-    readable.on('close', c);
-    readable.on('error', err);
-  });
-}
-
-export async function* parseFragmentedMP4(readable: Readable): AsyncGenerator<MP4Atom> {
-  try {
-    while (true) {
-      const header = await readLength(readable, 8);
-      const length = header.readInt32BE(0) - 8;
-      const type = header.slice(4).toString();
-      const data = await readLength(readable, length);
-      yield { header, length, type, data };
-    }
-  } catch (error) {
-    // Stream ended or closed - this is expected when stopping
-    if (error instanceof Error && (
-      error.message.includes('stream ended') ||
-      error.message.includes('stream closed')
-    )) {
-      return; // Gracefully exit the generator
-    }
-    throw error; // Re-throw unexpected errors
-  }
-}
-
 export class RecordingDelegate implements CameraRecordingDelegate {
-  private readonly hap: Hap;
   private readonly log: HostLogger;
-  private readonly videoProcessor: string;
-  private streamUrl: string;
-  private base64auth: string;
-  private readonly cameraName: string;
+  private readonly label: string;
+  private configuration?: CameraRecordingConfiguration;
+  private active = false;
+  private releaseSource?: () => void;
+  private recording?: Recording;
+  private disposed = false;
 
-  private preBufferSession?: Mp4Session;
-  private preBuffer?: PreBuffer;
-  private preBufferInitPromise?: Promise<void>;
-  private currentRecordingConfiguration?: CameraRecordingConfiguration;
-  private prebufferEncoderSignature?: string;
-  private activeFFmpegProcesses = new Map<string, ChildProcess>();
-  private streamAbortControllers = new Map<string, AbortController>();
-  private closedStreams = new Set<string>();
-  private recordingActive = false;
-  private shuttingDown = false;
-
-  constructor(
-    private readonly context: IntercomContext,
-    streamUrl: string,
-    base64auth: string,
-    cameraName: string,
-  ) {
-    this.log = context.log;
-    this.hap = context.hap;
-    this.videoProcessor = 'ffmpeg';
-    this.streamUrl = streamUrl;
-    this.base64auth = base64auth;
-    this.cameraName = cameraName;
+  constructor(private readonly options: RecordingDelegateOptions) {
+    this.log = options.log;
+    this.label = options.label;
   }
 
-  /** Ends every recording and the prebuffer for good (the accessory is gone, or the host stops). */
-  dispose(): void {
-    this.shuttingDown = true;
-    this.log.info(`[${this.cameraName}] Shutting down recording delegate`, this.streamUrl);
-    // Abort all active streams
-    this.streamAbortControllers.forEach(controller => controller.abort());
-    this.streamAbortControllers.clear();
-    this.closedStreams.clear();
-    // Kill all FFmpeg processes
-    this.activeFFmpegProcesses.forEach(proc => {
-      if (!proc.killed) {
-        proc.kill('SIGTERM');
-      }
-    });
-    this.activeFFmpegProcesses.clear();
-    // Kill prebuffer process
-    if (this.preBufferSession?.process && !this.preBufferSession.process.killed) {
-      this.preBufferSession.process.kill('SIGKILL');
-    }
-    if (this.preBufferSession?.server) {
-      this.preBufferSession.server.close();
-    }
+  /** Whether the prebuffer is being kept. */
+  get prebuffering(): boolean {
+    return this.releaseSource !== undefined;
   }
 
-  updateRecordingActive(active: boolean): Promise<void> {
-    this.recordingActive = active;
-    this.log.info(`[${this.cameraName}] Recording active status changed to: ${active}`, this.streamUrl);
-    if (active) {
-      void this.startPreBuffer().catch((error) => {
-        this.log.warn(`[${this.cameraName}] Failed to warm prebuffer: ${error}`, this.streamUrl);
-      });
-    } else {
-      // Recording was turned off: tear the prebuffer down so its FFmpeg process
-      // and localhost TCP server do not keep running for the rest of the
-      // process lifetime. startPreBuffer() re-warms it on re-activation.
-      this.stopPreBuffer();
-    }
-    return Promise.resolve();
+  updateRecordingActive(active: boolean): void {
+    this.active = active;
+    this.log.info(`${this.label} HomeKit Secure Video recording is ${active ? 'on' : 'off'}.`);
+    this.updatePrebuffer();
   }
 
-  /**
-   * Takes a new stream for the prebuffer and the recordings to come. A running
-   * prebuffer reads the old stream, so it restarts on the new one.
-   */
-  updateSource(streamUrl: string, base64auth: string): void {
-    if (streamUrl === this.streamUrl && base64auth === this.base64auth) {
-      return;
-    }
-    this.streamUrl = streamUrl;
-    this.base64auth = base64auth;
-    // Let a prebuffer that is starting finish first, or it would come up on the old stream.
-    void (this.preBufferInitPromise ?? Promise.resolve())
-      .catch(() => undefined)
-      .then(() => {
-        if (!this.preBufferSession || this.shuttingDown) {
-          return;
-        }
-        this.log.info(`[${this.cameraName}] Stream moved; restarting prebuffer on ${this.streamUrl}`);
-        this.stopPreBuffer();
-        if (this.recordingActive) {
-          void this.startPreBuffer().catch((error) => {
-            this.log.warn(`[${this.cameraName}] Failed to restart prebuffer: ${error}`, this.streamUrl);
-          });
-        }
-      });
-  }
-
-  private stopPreBuffer(): void {
-    if (!this.preBufferSession && !this.preBuffer) {
-      return;
-    }
-    this.log.info(`[${this.cameraName}] Stopping prebuffer for ${this.streamUrl}`);
-    if (this.preBufferSession?.process && !this.preBufferSession.process.killed) {
-      this.preBufferSession.process.kill('SIGKILL');
-    }
-    if (this.preBufferSession?.server) {
-      this.preBufferSession.server.close();
-    }
-    this.preBufferSession = undefined;
-    this.preBuffer = undefined;
-  }
-
-  updateRecordingConfiguration(config: CameraRecordingConfiguration | undefined): Promise<void> {
-    this.log.info(`[${this.cameraName}] Recording configuration updated`, this.streamUrl);
-    this.currentRecordingConfiguration = config;
-
-    if (!config) {
-      // HomeKit cleared the selection (recording management reset): drop the prebuffer.
-      this.stopPreBuffer();
-      return Promise.resolve();
-    }
-
-    if (this.recordingActive) {
-      // If a prebuffer is already running with different (or default) encoder
-      // settings, tear it down so it re-warms with the freshly negotiated ones.
-      const desired = this.buildPrebufferEncoderArgs().join('');
-      if (this.preBufferSession && desired !== this.prebufferEncoderSignature) {
-        this.log.info(`[${this.cameraName}] Recording configuration changed; re-warming prebuffer encoder`, this.streamUrl);
-        this.stopPreBuffer();
-      }
-      void this.startPreBuffer().catch((error) => {
-        this.log.warn(`[${this.cameraName}] Failed to warm prebuffer after configuration update: ${error}`, this.streamUrl);
-      });
-    }
-    return Promise.resolve();
-  }
-
-  async *handleRecordingStreamRequest(streamId: number): AsyncGenerator<RecordingPacket> {
-    const streamKey = this.toStreamKey(streamId);
-    this.closedStreams.delete(streamKey);
-
-    this.log.info(`[${this.cameraName}] Recording stream request received for stream ID: ${streamId}`, this.streamUrl);
-    if (!this.currentRecordingConfiguration) {
-      this.log.error(`[${this.cameraName}] No recording configuration available`, this.streamUrl);
-      return;
-    }
-
-    const abortController = new AbortController();
-    this.streamAbortControllers.set(streamKey, abortController);
-
-    let fragmentCount = 0;
-    try {
-      await this.startPreBuffer();
-      if (this.isStreamClosed(streamKey, abortController.signal)) {
-        this.log.debug(`[${this.cameraName}] Stream ${streamId} aborted before fragments started`, this.streamUrl);
-        return;
-      }
-
-      const fragmentGenerator = this.handleFragmentsRequests(
-        this.currentRecordingConfiguration,
-        streamKey,
-        abortController.signal,
+  updateRecordingConfiguration(configuration: CameraRecordingConfiguration | undefined): void {
+    // A recording that runs keeps the configuration it started with: it read it once.
+    this.configuration = configuration;
+    if (configuration) {
+      const [width, height, fps] = configuration.videoCodec.resolution;
+      this.log.debug(
+        `${this.label} HKSV configuration: ${width}x${height}@${fps}, ${configuration.videoCodec.parameters.bitRate} kbps, ` +
+        `fragments of ${configuration.mediaContainerConfiguration.fragmentLength} ms.`,
       );
-      for await (const fragmentBuffer of fragmentGenerator) {
-        if (this.isStreamClosed(streamKey, abortController.signal)) {
-          this.log.debug(`[${this.cameraName}] Stream ${streamId} aborted, stopping fragment yields`, this.streamUrl);
-          return;
-        }
-        fragmentCount++;
-        yield { data: fragmentBuffer, isLast: false };
-      }
-
-      if (this.isStreamClosed(streamKey, abortController.signal)) {
-        this.log.debug(`[${this.cameraName}] Stream ${streamId} aborted after fragment loop`, this.streamUrl);
-        return;
-      }
-
-      this.log.info(`[${this.cameraName}] ✅ Recording completed successfully. Total fragments: ${fragmentCount}`, this.streamUrl);
-      yield { data: Buffer.alloc(0), isLast: true };
-    } catch (error) {
-      if (this.isStreamClosed(streamKey, abortController.signal)) {
-        this.log.debug(`[${this.cameraName}] Stream ${streamId} aborted while handling recording`, this.streamUrl);
-        return;
-      }
-
-      this.log.error(`[${this.cameraName}] ❌ Recording stream error: ${error}`, this.streamUrl);
-      yield { data: Buffer.alloc(0), isLast: true };
-    } finally {
-      this.streamAbortControllers.delete(streamKey);
-      this.closedStreams.delete(streamKey);
     }
+    this.updatePrebuffer();
   }
 
-  closeRecordingStream(streamId: number, reason?: HDSProtocolSpecificErrorReason): void {
-    const streamKey = this.toStreamKey(streamId);
-    this.log.info(`[${this.cameraName}] Recording stream closed for stream ID: ${streamId}, reason: ${reason}`, this.streamUrl);
-    this.closedStreams.add(streamKey);
-    this.streamAbortControllers.get(streamKey)?.abort();
-    this.streamAbortControllers.delete(streamKey);
-
-    const process = this.activeFFmpegProcesses.get(streamKey);
-    if (process && !process.killed) {
-      process.kill('SIGTERM');
-      setTimeout(() => {
-        if (!process.killed) {
-          process.kill('SIGKILL');
-        }
-      }, 1000);
-    }
-    this.activeFFmpegProcesses.delete(streamKey);
-  }
-
-  async startPreBuffer(): Promise<void> {
-    if (this.shuttingDown || this.preBufferSession) {
+  async *handleRecordingStreamRequest(streamId: number, signal?: AbortSignal): AsyncGenerator<RecordingPacket> {
+    const configuration = this.configuration;
+    if (!configuration || this.disposed) {
+      this.log.warn(`${this.label} HomeKit asked for a recording, but selected no recording configuration.`);
+      yield END_OF_STREAM;
       return;
     }
 
-    if (!this.preBufferInitPromise) {
-      this.preBufferInitPromise = (async () => {
-        this.log.info(`[${this.cameraName}] Starting prebuffer for ${this.streamUrl}`);
-        // No `-re`: this is a live source, so read frames as they arrive. `-re`
-        // would pace input to the declared rate and drift the prebuffer behind
-        // real time, which conflicts with the low-latency flags below.
-        const ffmpegInput = [
-          '-use_wallclock_as_timestamps', '1',
-          '-probesize', '200000',
-          '-analyzeduration', '0',
-          '-fflags', '+genpts+nobuffer+igndts',
-          '-flags', 'low_delay',
-          '-max_delay', '0',
-          '-thread_queue_size', '1024',
-          '-f', 'mjpeg',
-          '-i', this.streamUrl,
-        ];
-        if (this.base64auth) {
-          ffmpegInput.unshift('-headers', `Authorization: Basic ${this.base64auth}\r\n`);
-        }
-
-        const encoderArgs = this.buildPrebufferEncoderArgs();
-        this.prebufferEncoderSignature = encoderArgs.join('');
-        this.preBuffer = new PreBuffer(ffmpegInput, this.cameraName, this.videoProcessor, this.log, encoderArgs);
-        this.preBufferSession = await this.preBuffer.startPreBuffer();
-      })()
-        .finally(() => {
-          this.preBufferInitPromise = undefined;
-        });
-    }
-
-    await this.preBufferInitPromise;
-  }
-
-  async *handleFragmentsRequests(
-    config: CameraRecordingConfiguration,
-    streamKey: string,
-    abortSignal?: AbortSignal,
-  ): AsyncGenerator<Buffer> {
-    if (!this.preBuffer) {
-      throw new Error('No video source configured');
-    }
-
-    if (this.isStreamClosed(streamKey, abortSignal)) {
-      return;
-    }
-
-    const input = await this.preBuffer.getVideo(config.mediaContainerConfiguration.fragmentLength ?? PREBUFFER_LENGTH);
-    if (this.isStreamClosed(streamKey, abortSignal)) {
-      return;
-    }
-
-    const session = await this.startFFMPegFragmetedMP4Session(this.videoProcessor, input);
-    const { cp, generator } = session;
-    this.activeFFmpegProcesses.set(streamKey, cp);
-
-    const abortHandler = () => {
-      if (!cp.killed) {
-        cp.kill('SIGTERM');
-        setTimeout(() => {
-          if (!cp.killed) {
-            cp.kill('SIGKILL');
-          }
-        }, 1000);
-      }
+    this.recording?.stop();
+    const recording: Recording = { streamId, closed: false, wake: () => undefined, stop: () => undefined };
+    recording.stop = () => {
+      recording.closed = true;
+      recording.wake();
     };
-    abortSignal?.addEventListener('abort', abortHandler, { once: true });
+    this.recording = recording;
+    signal?.addEventListener('abort', recording.stop, { once: true });
 
-    let moofBuffer: Buffer | null = null;
-    let pending: Buffer[] = [];
-    let isFirst = true;
-    let fragmentCount = 0;
+    const started = Date.now();
+    let fragments = 0;
+    let session: EncoderSession | undefined;
 
     try {
-      this.log.info(`[${this.cameraName}] 📹 Starting video fragments generation for stream ID: ${streamKey}`, this.streamUrl);
-      for await (const box of generator) {
-        if (this.isStreamClosed(streamKey, abortSignal)) {
+      session = await this.startEncoder(configuration, recording);
+      this.log.info(`${this.label} HKSV recording started (${session.description}).`);
+
+      let initialized = false;
+      for (;;) {
+        const segment = await session.next(initialized ? session.fragmentMs * 2 + 2000 : FIRST_SEGMENT_TIMEOUT_MS);
+        if (recording.closed) {
+          return; // HomeKit closed the stream: nothing more is sent
+        }
+        if (!segment) {
+          this.log.warn(`${this.label} HKSV recording ended early: ${session.failure()}`);
+          yield END_OF_STREAM;
           return;
         }
-
-        pending.push(box.header, box.data);
-        if (isFirst && box.type === 'moov') {
-          this.log.info(`[${this.cameraName}] 📦 First moov atom received, yielding initial fragment`, this.streamUrl);
-          if (this.isStreamClosed(streamKey, abortSignal)) {
-            return;
-          }
-          yield Buffer.concat(pending);
-          pending = [];
-          isFirst = false;
-        } else if (box.type === 'moof') {
-          moofBuffer = Buffer.concat([box.header, box.data]);
-          this.log.debug(`[${this.cameraName}] 📦 moof atom received`, this.streamUrl);
-        } else if (box.type === 'mdat' && moofBuffer) {
-          const fragment = Buffer.concat([moofBuffer, box.header, box.data]);
-          fragmentCount++;
-          this.log.debug(`[${this.cameraName}] 📦 Fragment ${fragmentCount} (moof+mdat, ${fragment.length} bytes)`, this.streamUrl);
-          if (this.isStreamClosed(streamKey, abortSignal)) {
-            return;
-          }
-          yield fragment;
-          moofBuffer = null;
+        if (segment.kind === 'init') {
+          initialized = true;
+          yield { data: segment.data, isLast: false };
+          continue;
+        }
+        fragments++;
+        const isLast = Date.now() - started > MAX_RECORDING_MS;
+        yield { data: segment.data, isLast };
+        if (isLast) {
+          this.log.info(`${this.label} HKSV recording reached its maximum length.`);
+          return;
         }
       }
-      this.log.info(`[${this.cameraName}] ✅ Recording fragments generation completed. Total fragments: ${fragmentCount}`, this.streamUrl);
-    } catch (e) {
-      if (this.isStreamClosed(streamKey, abortSignal) || cp.killed) {
+    } catch (error) {
+      if (recording.closed) {
         return;
       }
-      this.log.error(`[${this.cameraName}] ❌ Recording fragments generation error: ${e}`, this.streamUrl);
-      throw e;
+      this.log.error(`${this.label} HKSV recording failed: ${(error as Error).message}`);
+      yield END_OF_STREAM;
     } finally {
-      abortSignal?.removeEventListener('abort', abortHandler);
-      this.log.info(`[${this.cameraName}] 🧹 Cleaning up recording session for stream ID: ${streamKey}`, this.streamUrl);
-      if (!cp.killed) {
-        cp.kill('SIGTERM');
-        setTimeout(() => {
-          if (!cp.killed) {
-            cp.kill('SIGKILL');
-          }
-        }, 1000);
+      signal?.removeEventListener('abort', recording.stop);
+      recording.closed = true;
+      session?.close();
+      if (this.recording === recording) {
+        this.recording = undefined;
       }
-      this.activeFFmpegProcesses.delete(streamKey);
+      const seconds = Math.round((Date.now() - started) / 1000);
+      this.log.info(`${this.label} HKSV recording ended: ${fragments} fragment${fragments === 1 ? '' : 's'} in ${seconds} s.`);
     }
   }
 
-  private async startFFMPegFragmetedMP4Session(
-    ffmpegPath: string,
-    input: string[],
-  ): Promise<FFMpegFragmentedMP4Session> {
-    const args = ['-hide_banner', ...input,
-      '-f', 'mp4',
-      '-vcodec', 'copy',
-      '-an',
-      '-movflags', 'frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset',
-      'pipe:1'];
+  /** HomeKit has the whole recording: the last fragment was acknowledged. */
+  acknowledgeStream(streamId: number): void {
+    this.close(streamId);
+  }
 
-    const cp = spawn(ffmpegPath, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
-    let intentionallyKilled = false;
+  closeRecordingStream(streamId: number, reason: HDSProtocolSpecificErrorReason | undefined): void {
+    // 0 is NORMAL; undefined is the connection to the home hub closing.
+    if (reason !== undefined && reason !== 0) {
+      this.log.warn(`${this.label} HomeKit closed the recording: ${CLOSE_REASONS[reason] ?? reason}.`);
+    }
+    this.close(streamId);
+  }
 
-    // Track if process was intentionally killed
-    const originalKill = cp.kill.bind(cp);
-    cp.kill = function(signal?: NodeJS.Signals) {
-      intentionallyKilled = true;
-      return originalKill(signal);
-    };
+  /** Ends the recording and the prebuffer for good (the accessory is gone, or the host stops). */
+  dispose(): void {
+    this.disposed = true;
+    this.recording?.stop();
+    this.updatePrebuffer();
+  }
 
-    cp.on('exit', (code, signal) => {
-      if (code === 0 || code === null) {
-        this.log.info(`[${this.cameraName}] [FFmpeg] exited successfully with code ${code}, signal ${signal}`);
-      } else if (intentionallyKilled || signal === 'SIGTERM' || signal === 'SIGKILL') {
-        // Process was killed intentionally, this is expected
-        this.log.debug(`[${this.cameraName}] [FFmpeg] exited with code ${code}, signal ${signal} (intentional kill)`);
-      } else {
-        this.log.error(`[${this.cameraName}] [FFmpeg] exited with code ${code}, signal ${signal}`);
+  private close(streamId: number): void {
+    if (this.recording?.streamId === streamId) {
+      this.recording.stop();
+    }
+  }
+
+  /** The prebuffer is kept exactly while HomeKit has recording on and has selected a configuration. */
+  private updatePrebuffer(): void {
+    const wanted = this.active && this.configuration !== undefined && !this.disposed;
+    if (wanted && !this.releaseSource) {
+      this.options.source.keepHistory(PREBUFFER_MS + PREBUFFER_MARGIN_MS);
+      this.releaseSource = this.options.source.hold();
+      this.log.debug(`${this.label} HKSV prebuffer on.`);
+    } else if (!wanted && this.releaseSource) {
+      this.releaseSource();
+      this.releaseSource = undefined;
+      this.options.source.keepHistory(0);
+      this.log.debug(`${this.label} HKSV prebuffer off.`);
+    }
+  }
+
+  private async startEncoder(configuration: CameraRecordingConfiguration, recording: Recording): Promise<EncoderSession> {
+    const { source } = this.options;
+    const path = this.options.ffmpeg();
+    const encoders = await ffmpegEncoders(path);
+    // The prebuffer has a picture already; a camera that is just (re)connecting gets a moment.
+    await Promise.race([
+      source.fresh(PREBUFFER_MS + PREBUFFER_MARGIN_MS, 5000),
+      new Promise<void>((resolve) => (recording.wake = resolve)),
+    ]);
+    if (recording.closed) {
+      throw new Error('closed');
+    }
+
+    const fps = clamp(Math.min(configuration.videoCodec.resolution[2] || 30, Math.round(source.frameRate)), 5, 30);
+    const withAudio = this.options.audioActive();
+    const args = recordingArguments(configuration, fps, withAudio, encoders, this.options.hap);
+
+    const label = `${this.label} [hksv]`;
+    const ffmpeg = new FfmpegProcess({ path, args, log: this.log, label, extraInputs: withAudio ? 1 : 0 });
+    const segmenter = new Fmp4Segmenter();
+    const segments: Array<{ kind: 'init' | 'fragment'; data: Buffer }> = [];
+    let ended = false;
+    let failure = '';
+
+    ffmpeg.stdout.on('data', (chunk: Buffer) => {
+      try {
+        segments.push(...segmenter.push(chunk));
+      } catch (error) {
+        failure = (error as Error).message;
+        ended = true;
       }
+      recording.wake();
+    });
+    void ffmpeg.exited.then(() => {
+      ended = true;
+      recording.wake();
     });
 
-    if (cp.stderr) {
-      cp.stderr.on('data', data => {
-        const msg = data.toString();
-        if (intentionallyKilled || KNOWN_BENIGN_FFMPEG_ERROR.test(msg)) {
-          this.log.debug(`[${this.cameraName}] [FFmpeg stderr]: ${msg.trim()} (benign)`);
-          return;
-        }
-        if (msg.includes('moov') || msg.toLowerCase().includes('error') || msg.toLowerCase().includes('failed')) {
-          this.log.warn(`[${this.cameraName}] [FFmpeg stderr]: ${msg.trim()}`);
-        }
-      });
+    const pump = new FramePump({ source, sink: ffmpeg.stdin, fps, backlogMs: PREBUFFER_MS });
+    let clock: PcmClock | undefined;
+    let line: IntercomAudioLine | undefined;
+    if (withAudio) {
+      clock = new PcmClock(ffmpeg.input(3), PREBUFFER_MS);
+      line = this.options.audio?.open((pcm) => clock?.write(pcm));
     }
 
-    async function* generator() {
-      try {
-        while (true) {
-          const header = await readLength(cp.stdout!, 8);
-          const length = header.readInt32BE(0) - 8;
-          const type = header.slice(4).toString();
-          const data = await readLength(cp.stdout!, length);
-          yield { header, length, type, data };
-        }
-      } catch (error) {
-        if (cp.killed) {
-          // Process was killed, this is expected
-          return;
-        }
-        throw error;
-      }
-    }
+    const [width, height] = configuration.videoCodec.resolution;
+    return {
+      description: `${width}x${height}@${fps}, ${withAudio ? (line ? 'with the door\'s sound' : 'silent track') : 'no sound'}`,
+      fragmentMs: configuration.mediaContainerConfiguration.fragmentLength,
+      failure: () => failure || ffmpeg.lastError() || 'the encoder stopped',
+      next: (timeoutMs) => new Promise((resolve) => {
+        const settle = (): void => {
+          if (segments.length) {
+            done(segments.shift());
+          } else if (ended || recording.closed) {
+            done(undefined);
+          }
+        };
+        const done = (segment: { kind: 'init' | 'fragment'; data: Buffer } | undefined): void => {
+          clearTimeout(timer);
+          recording.wake = () => undefined;
+          resolve(segment);
+        };
+        const timer = setTimeout(() => {
+          failure = failure || `no video from the encoder for ${Math.round(timeoutMs / 1000)} s (${ffmpeg.lastError() || 'no output'})`;
+          done(undefined);
+        }, timeoutMs);
+        recording.wake = settle;
+        settle();
+      }),
+      close: () => {
+        pump.stop();
+        clock?.stop();
+        line?.release();
+        ffmpeg.kill();
+      },
+    };
+  }
+}
 
-    return { cp, generator: generator() };
+/** hap-nodejs' HDSProtocolSpecificErrorReason, by number. */
+const CLOSE_REASONS = [
+  'normal', 'not allowed', 'busy', 'cancelled', 'unsupported',
+  'unexpected failure', 'timeout', 'bad data', 'protocol error', 'invalid configuration',
+];
+
+interface EncoderSession {
+  description: string;
+  fragmentMs: number;
+  /** The next segment; undefined when the encoder ended, the stream was closed, or nothing came in time. */
+  next(timeoutMs: number): Promise<{ kind: 'init' | 'fragment'; data: Buffer } | undefined>;
+  failure(): string;
+  close(): void;
+}
+
+/**
+ * Ends a stream that has no (further) fragment to give. The packet carries one byte:
+ * hap-nodejs before 2.3.1 sends nothing at all for an empty last packet, and HomeKit
+ * would wait for an end that never comes.
+ */
+const END_OF_STREAM: RecordingPacket = { data: Buffer.alloc(1), isLast: true };
+
+/** ffmpeg's arguments for an HKSV recording: JPEGs on stdin (and PCM on pipe:3) to fragmented MP4 on stdout. */
+export function recordingArguments(
+  configuration: CameraRecordingConfiguration,
+  fps: number,
+  withAudio: boolean,
+  encoders: ReadonlySet<string>,
+  hap: Pick<Hap, 'H264Profile' | 'H264Level' | 'AudioRecordingCodecType' | 'AudioRecordingSamplerate'>,
+): string[] {
+  const video = configuration.videoCodec;
+  const [width, height] = video.resolution;
+  const fragmentMs = configuration.mediaContainerConfiguration.fragmentLength || 4000;
+  // A fragment starts on a key frame and may not be longer than HomeKit selected.
+  const keyFrameMs = Math.min(video.parameters.iFrameInterval || fragmentMs, fragmentMs);
+  const gop = Math.max(1, Math.round((fps * keyFrameMs) / 1000));
+  const bitrate = clamp(Math.round(video.parameters.bitRate || 2000), 200, 10_000);
+
+  const profile = h264Profile(hap, video.parameters.profile);
+  const level = h264Level(hap, video.parameters.level);
+
+  const args = [
+    '-hide_banner', '-loglevel', 'error', '-nostats',
+    // The format and rate are given: nothing to probe for, so the first fragment is not kept waiting.
+    '-probesize', '32', '-analyzeduration', '0',
+    '-f', 'mjpeg', '-framerate', `${fps}`, '-i', 'pipe:0',
+  ];
+  if (withAudio) {
+    args.push('-f', 's16le', '-ar', `${PCM_RATE}`, '-ac', '1', '-i', 'pipe:3', '-map', '0:v:0', '-map', '1:a:0');
+  } else {
+    args.push('-map', '0:v:0', '-an');
   }
 
-  /**
-   * Builds the libx264 args for the prebuffer encoder. When HomeKit has selected
-   * a recording configuration we honour its resolution, frame rate, bitrate and
-   * profile so recordings match what was negotiated; otherwise we fall back to a
-   * safe 720p/CRF default. Keyframes stay on a 1-second cadence regardless: the
-   * prebuffer-replay path starts a recording at a `moof` boundary, and a short
-   * GOP keeps that close to a keyframe so playback starts cleanly.
-   */
-  private buildPrebufferEncoderArgs(): string[] {
-    const config = this.currentRecordingConfiguration;
+  args.push(
+    '-codec:v', 'libx264',
+    '-preset', 'veryfast',
+    ...(profile ? ['-profile:v', profile] : []),
+    ...(level ? ['-level:v', level] : []),
+    '-filter:v', videoFilter(width, height),
+    '-r', `${fps}`, // unprobed, the input's rate is not known to the encoder: say it
+    '-pix_fmt', 'yuv420p',
+    '-color_range', 'tv',
+    '-b:v', `${bitrate}k`, '-maxrate', `${bitrate}k`, '-bufsize', `${bitrate * 2}k`,
+    '-g', `${gop}`, '-keyint_min', `${gop}`, '-sc_threshold', '0', '-bf', '0',
+    '-force_key_frames', `expr:gte(t,n_forced*${keyFrameMs / 1000})`,
+  );
 
-    const base = [
-      '-vcodec', 'libx264',
-      // MJPEG sources decode to yuvj422p; baseline/main only accept 4:2:0 (#162).
-      '-pix_fmt', 'yuv420p',
-      '-color_range', 'pc',
-      '-colorspace', 'bt470bg',
-      '-color_primaries', 'smpte170m',
-      '-color_trc', 'smpte170m',
-      '-preset', 'veryfast',
-      '-tune', 'zerolatency',
-    ];
-
-    if (!config) {
-      return [
-        ...base,
-        '-crf', '22',
-        '-g', '25',
-        '-keyint_min', '25',
-        '-sc_threshold', '0',
-        '-bf', '0',
-        '-force_key_frames', 'expr:gte(t,n_forced*1)',
-        // eslint-disable-next-line max-len
-        '-vf', 'fps=25:round=down,scale=\'min(1280,iw)\':\'min(720,ih)\':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2',
-        '-an',
-      ];
-    }
-
-    const [rawWidth, rawHeight, rawFps] = config.videoCodec.resolution;
-    const width = this.clamp(Math.round(rawWidth || 1280), 64, 1920);
-    const height = this.clamp(Math.round(rawHeight || 720), 64, 1080);
-    const fps = this.clamp(Math.round(rawFps || 25), 2, 30);
-    const bitrateKbps = this.normalizeBitrateKbps(config.videoCodec.parameters.bitRate);
-    const profile = this.mapH264Profile(config.videoCodec.parameters.profile);
-    const level = this.mapH264Level(config.videoCodec.parameters.level);
-
-    const args = [...base];
-    if (profile) {
-      args.push('-profile:v', profile);
-    }
-    if (level) {
-      args.push('-level:v', level);
-    }
-    if (bitrateKbps) {
-      args.push('-b:v', `${bitrateKbps}k`, '-maxrate', `${bitrateKbps}k`, '-bufsize', `${bitrateKbps * 2}k`);
+  if (withAudio) {
+    const audio = configuration.audioCodec;
+    const eld = audio.type === hap.AudioRecordingCodecType.AAC_ELD;
+    const rate = {
+      [hap.AudioRecordingSamplerate.KHZ_8]: 8, [hap.AudioRecordingSamplerate.KHZ_16]: 16, [hap.AudioRecordingSamplerate.KHZ_24]: 24,
+      [hap.AudioRecordingSamplerate.KHZ_32]: 32, [hap.AudioRecordingSamplerate.KHZ_44_1]: 44.1, [hap.AudioRecordingSamplerate.KHZ_48]: 48,
+    }[audio.samplerate as number] ?? 32;
+    if (encoders.has('libfdk_aac')) {
+      args.push('-codec:a', 'libfdk_aac', '-profile:a', eld ? 'aac_eld' : 'aac_low');
     } else {
-      args.push('-crf', '22');
+      args.push('-codec:a', 'aac'); // AAC-LC, which is what is advertised
     }
-    args.push(
-      '-g', `${fps}`,
-      '-keyint_min', `${fps}`,
-      '-sc_threshold', '0',
-      '-bf', '0',
-      '-force_key_frames', 'expr:gte(t,n_forced*1)',
-      // eslint-disable-next-line max-len
-      '-vf', `fps=${fps}:round=down,scale='min(${width},iw)':'min(${height},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`,
-      '-an',
-    );
-    return args;
+    args.push('-ar', `${rate}k`, '-ac', `${audio.audioChannels || 1}`, '-b:a', `${clamp(audio.bitrate || 48, 24, 128)}k`);
   }
 
-  /** HomeKit advertises the recording bitrate in kbit/s; guard against a stray bit/s value. */
-  private normalizeBitrateKbps(value: number | undefined): number | undefined {
-    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-      return undefined;
-    }
-    const kbps = value > 100000 ? Math.round(value / 1000) : Math.round(value);
-    return this.clamp(kbps, 300, 8000);
-  }
+  args.push(
+    '-max_muxing_queue_size', '1024',
+    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+    '-flush_packets', '1',
+    '-f', 'mp4', 'pipe:1',
+  );
+  return args;
+}
 
-  private mapH264Profile(profile: H264Profile): string | undefined {
-    switch (profile) {
-      case H264Profile.BASELINE:
-        return 'baseline';
-      case H264Profile.MAIN:
-        return 'main';
-      case H264Profile.HIGH:
-        return 'high';
-      default:
-        return undefined;
-    }
-  }
+export function h264Profile(hap: Pick<Hap, 'H264Profile'>, profile: number): string | undefined {
+  return { [hap.H264Profile.BASELINE]: 'baseline', [hap.H264Profile.MAIN]: 'main', [hap.H264Profile.HIGH]: 'high' }[profile];
+}
 
-  /**
-   * Maps the negotiated HKSV level to a libx264 `-level:v` string. Safe to pin
-   * because HomeKit only ever pairs a level with a resolution it permits, and we
-   * clamp the encoder to <=1080p — all within level 4.0.
-   */
-  private mapH264Level(level: H264Level): string | undefined {
-    switch (level) {
-      case H264Level.LEVEL3_1:
-        return '3.1';
-      case H264Level.LEVEL3_2:
-        return '3.2';
-      case H264Level.LEVEL4_0:
-        return '4.0';
-      default:
-        return undefined;
-    }
-  }
+export function h264Level(hap: Pick<Hap, 'H264Level'>, level: number): string | undefined {
+  return { [hap.H264Level.LEVEL3_1]: '3.1', [hap.H264Level.LEVEL3_2]: '3.2', [hap.H264Level.LEVEL4_0]: '4.0' }[level];
+}
 
-  private clamp(value: number, min: number, max: number): number {
-    return Math.max(min, Math.min(max, value));
-  }
+/**
+ * Scales to fit within the size asked (never up), with even sides, and brings the
+ * JPEGs' full-range colours to the limited range H.264 players expect.
+ */
+export function videoFilter(width: number, height: number): string {
+  const w = clamp(Math.round(width || 1280), 64, 3840);
+  const h = clamp(Math.round(height || 720), 64, 2160);
+  return `scale=w='min(${w},iw)':h='min(${h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:in_range=pc:out_range=tv`;
+}
 
-  private toStreamKey(streamId: number | string): string {
-    return String(streamId);
-  }
-
-  private isStreamClosed(streamKey: string, abortSignal?: AbortSignal): boolean {
-    return this.closedStreams.has(streamKey) || !!abortSignal?.aborted || this.shuttingDown;
-  }
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
 }

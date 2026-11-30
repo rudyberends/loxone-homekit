@@ -1,358 +1,147 @@
-import type { IntercomContext } from '../IntercomContext';
-import { get as httpGet } from 'http';
-import { get as httpsGet } from 'https';
-import {
-  AudioStreamingCodecType,
-  AudioStreamingSamplerate,
+import type { ReturnAudioTranscoder, RtpSplitter } from '@homebridge/camera-utils';
+import { createSocket, Socket } from 'dgram';
+import type {
   CameraController,
-  CameraControllerOptions,
-  CameraRecordingOptions,
   CameraStreamingDelegate,
-  CameraStreamingOptions,
-  EventTriggerOption,
-  H264Level,
-  H264Profile,
-  MediaContainerType,
   PrepareStreamCallback,
   PrepareStreamRequest,
-  Resolution,
+  PrepareStreamResponse,
   SnapshotRequest,
   SnapshotRequestCallback,
-  SRTPCryptoSuites,
+  StartStreamRequest,
   StreamingRequest,
   StreamRequestCallback,
-  PrepareStreamResponse,
-  StartStreamRequest,
 } from 'hap-nodejs';
+import { get as httpGet } from 'http';
+import { get as httpsGet } from 'https';
+import type { Readable } from 'stream';
+import type { Hap, HostLogger } from '../../HomeKitHost';
+import { cameraUtils, ffmpegEncoders, FfmpegProcess } from '../media/Ffmpeg';
+import { FramePump, MjpegSource } from '../media/MjpegSource';
+import { PCM_RATE, PcmClock } from '../media/pcm';
+import type { IntercomAudio, IntercomAudioLine } from '../webrtc/IntercomAudio';
+import { h264Level, h264Profile, videoFilter } from './RecordingDelegate';
 
-import type { ReturnAudioTranscoder, RtpSplitter } from '@homebridge/camera-utils';
-
-import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
-import { createSocket, Socket } from 'dgram';
-import { Readable } from 'stream';
-import type { CameraSource, TwoWayAudioContext } from '../services/Camera';
-import { FfmpegStreamingProcess, StreamingDelegate as FfmpegStreamingDelegate } from './FfmpegStreamingProcess';
-import { LoxoneTalkbackSession } from './LoxoneTalkback';
-import { RecordingDelegate } from './RecordingDelegate';
-import { extractHost, tokenizeFfmpegArgs } from './ffmpegArgs';
-import type { Hap } from '../../HomeKitHost';
-
-/**
- * @homebridge/camera-utils (which brings ffmpeg) is an optional peer dependency: loaded
- * only once a camera streams, so a host without intercom video need not install it.
- */
-function cameraUtils(): typeof import('@homebridge/camera-utils') {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    return require('@homebridge/camera-utils');
-  } catch {
-    throw new Error('Intercom video needs the optional dependency @homebridge/camera-utils (npm install @homebridge/camera-utils)');
-  }
+export interface StreamingDelegateOptions {
+  hap: Hap;
+  log: HostLogger;
+  /** Leads each log line, e.g. `[Voordeur]`. */
+  label: string;
+  source: MjpegSource;
+  /** The intercom's own audio (a Loxone Intercom Gen 2): its microphone to HomeKit, HomeKit's talkback to its speaker. */
+  audio?: IntercomAudio;
+  /** For a camera without that: ffmpeg output arguments that take HomeKit's talkback to it. */
+  talkbackArguments?: () => string[];
+  /** A still picture over HTTP, where the camera has one, and its Basic auth. */
+  snapshot: () => { url?: string; auth: string };
+  ffmpeg: () => string;
 }
 
-  interface SessionInfo {
-      address: string; // address of the Hap controller
-      addressVersion: 'ipv4' | 'ipv6';
+interface PreparedSession {
+  address: string;
+  ipv6: boolean;
+  videoPort: number;
+  videoReturnPort: number;
+  videoSrtp: Buffer;
+  videoSsrc: number;
+  audioPort: number;
+  audioReturnPort: number;
+  audioSrtpKey: Buffer;
+  audioSrtpSalt: Buffer;
+  audioSsrc: number;
+  returnSplitter?: RtpSplitter;
+}
 
-      videoPort: number;
-      videoIncomingPort: number;
-      videoCryptoSuite: SRTPCryptoSuites; // should be saved if multiple suites are supported
-      videoSRTP: Buffer; // key and salt concatenated
-      videoSSRC: number; // rtp synchronisation source
+interface LiveSession {
+  closers: Array<() => void>;
+  watchdog?: NodeJS.Timeout;
+}
 
-      audioPort: number;
-      audioIncomingPort: number;
-      audioCryptoSuite: SRTPCryptoSuites;
-      audioSRTP: Buffer;
-      audioSRTPKey: Buffer;
-      audioSRTPSalt: Buffer;
-      audioSSRC: number;
-      returnAudioSplitter?: RtpSplitter;
-  }
+/** HomeKit asks for less than a doorbell picture needs (299 kbit/s at 720p): these are the least that is sent, in kbit/s. */
+const BITRATE_FLOOR: Array<[pixels: number, kbps: number]> = [
+  [1920 * 1080, 2500],
+  [1280 * 720, 1500],
+  [640 * 360, 600],
+  [0, 300],
+];
+/** A viewer that sends no RTCP for this long is gone. */
+const VIEWER_TIMEOUT_MS = 15_000;
+const SNAPSHOT_MAX_AGE_MS = 3000;
+const SNAPSHOT_TIMEOUT_MS = 4500;
 
-  type ActiveSession = {
-      mainProcess?: FfmpegStreamingProcess;
-      homekitAudioProcess?: FfmpegStreamingProcess;
-      returnProcess?: ReturnAudioTranscoder;
-      timeout?: NodeJS.Timeout;
-      socket?: Socket;
-      loxoneTalkback?: LoxoneTalkbackSession;
-      returnAudioStdout?: Readable;
-      returnAudioStdoutHandler?: (chunk: Buffer) => void;
-  };
+/**
+ * Live view and snapshots for a camera that sends JPEGs: per viewer one ffmpeg that
+ * encodes the camera's shared stream to H.264 over SRTP as HomeKit asked for it, plus,
+ * with a Loxone intercom's audio, its microphone to the viewer and the viewer's
+ * talkback to its speaker.
+ */
+export class StreamingDelegate implements CameraStreamingDelegate {
+  /** Set once the controller exists: it is what ends a session HomeKit did not end. */
+  controller?: CameraController;
 
-type TwoWayAudioMode = 'disabled' | 'custom-args' | 'loxone-intercom-v2';
-
-export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreamingDelegate {
-  public readonly controller: CameraController;
-  public readonly recordingDelegate: RecordingDelegate | undefined;
-  private streamUrl: string;
-  private base64auth: string;
-  private readonly cameraName: string;
-  private readonly twoWayAudioEnabled: boolean;
-  private readonly twoWayAudioMode: TwoWayAudioMode;
-  private readonly twoWayAudioOutputArgs?: string;
-  private twoWayAudioTemplateVars?: Record<string, string>;
-  private twoWayAudioContext?: TwoWayAudioContext;
-
-  private pendingSessions: { [index: string]: SessionInfo } = {};
-  private ongoingSessions: { [index: string]: ActiveSession } = {};
-
-  private cachedSnapshot: Buffer | null = null;
-  private cachedAt = 0;
-  private readonly cacheTtlMs = 5000;
-  private snapshotInFlight?: Promise<Buffer | null>;
-  private isShuttingDown = false;
-
-  //private readonly camera;
   private readonly hap: Hap;
-  private snapshotUrl?: string;
+  private readonly log: HostLogger;
+  private readonly label: string;
+  private readonly prepared = new Map<string, PreparedSession>();
+  private readonly sessions = new Map<string, LiveSession>();
+  private lastSnapshot?: Buffer;
+  private snapshotInFlight?: Promise<Buffer>;
+  private disposed = false;
 
-  constructor(
-      private readonly context: IntercomContext,
-      source: CameraSource,
-      cameraName: string,
-  ) {
-    this.hap = this.context.hap;
-    this.streamUrl = source.streamUrl;
-    this.base64auth = source.auth;
-    this.cameraName = cameraName;
-    this.snapshotUrl = source.snapshotUrl;
-    this.twoWayAudioTemplateVars = source.twoWayVars;
-    this.twoWayAudioContext = source.twoWayContext;
-    this.twoWayAudioOutputArgs = this.context.settings.twoWayAudioOutputArgs;
-    const isTwoWayEnabledInConfig = this.context.settings.enableTwoWayAudio;
-    const useLoxoneAutoMode = isTwoWayEnabledInConfig && this.twoWayAudioContext?.mode === 'loxone-intercom-v2';
-    const useCustomArgsMode = isTwoWayEnabledInConfig && !!this.twoWayAudioOutputArgs;
-
-    if (useLoxoneAutoMode) {
-      this.twoWayAudioMode = 'loxone-intercom-v2';
-      this.twoWayAudioEnabled = true;
-      this.context.log.info(`[${this.cameraName}] Two-way audio enabled (automatic Loxone mode).`);
-    } else if (useCustomArgsMode) {
-      this.twoWayAudioMode = 'custom-args';
-      this.twoWayAudioEnabled = true;
-      this.context.log.info(`[${this.cameraName}] Two-way audio enabled (custom FFmpeg output args).`);
-    } else {
-      this.twoWayAudioMode = 'disabled';
-      this.twoWayAudioEnabled = false;
-      if (isTwoWayEnabledInConfig) {
-        this.context.log.warn(
-          `[${this.cameraName}] Two-way audio requested, but no compatible mode is available. ` +
-          'For non-Loxone cameras set Advanced.TwoWayAudioOutputArgs.',
-        );
-      }
-    }
-
-    const enableHKSV = this.context.settings.enableHKSV;
-
-    if (enableHKSV) {
-      this.recordingDelegate = new RecordingDelegate(this.context, this.streamUrl, this.base64auth, this.cameraName);
-      this.context.log.info(`[${this.cameraName}] HKSV is Activated for this configuration.`);
-    } else {
-      this.recordingDelegate = undefined;
-      this.context.log.info(`[${this.cameraName}] HKSV is Disabled for this configuration.`);
-    }
-
-
-    const resolutions: Resolution[] = [
-      [320, 180, 30],
-      [320, 240, 15],   // Apple Watch requires this configuration (Apple Watch also seems to required OPUS @16K)
-      [320, 240, 30],
-      [480, 270, 30],
-      [480, 360, 30],
-      [640, 360, 30],
-      [640, 480, 30],
-      [1024, 768, 30],
-      [1280, 720, 30],
-    ];
-
-    const streamingOptions: CameraStreamingOptions = {
-      supportedCryptoSuites: [SRTPCryptoSuites.AES_CM_128_HMAC_SHA1_80],
-      video: {
-        codec: {
-          profiles: [H264Profile.BASELINE, H264Profile.MAIN, H264Profile.HIGH],
-          levels: [H264Level.LEVEL3_1, H264Level.LEVEL3_2, H264Level.LEVEL4_0],
-        },
-        resolutions: resolutions,
-      },
-      audio: {
-        twoWayAudio: this.twoWayAudioEnabled,
-        codecs: [
-          {
-            type: AudioStreamingCodecType.AAC_ELD,
-            samplerate: AudioStreamingSamplerate.KHZ_16,
-          },
-          {
-            type: AudioStreamingCodecType.OPUS,
-            samplerate: AudioStreamingSamplerate.KHZ_24,
-          },
-        ],
-      },
-    };
-
-    const recordingOptions: CameraRecordingOptions = {
-      overrideEventTriggerOptions: [
-        EventTriggerOption.MOTION,
-        EventTriggerOption.DOORBELL,
-      ],
-      prebufferLength: 4 * 1000, // prebufferLength always remains 4s ?
-      mediaContainerConfiguration: [
-        {
-          type: MediaContainerType.FRAGMENTED_MP4,
-          fragmentLength: 4000,
-        },
-      ],
-      video: {
-        parameters: {
-          profiles: [
-            H264Profile.BASELINE,
-            H264Profile.MAIN,
-            H264Profile.HIGH,
-          ],
-          levels: [
-            H264Level.LEVEL3_1,
-            H264Level.LEVEL3_2,
-            H264Level.LEVEL4_0,
-          ],
-        },
-        resolutions: resolutions,
-        type: this.hap.VideoCodecType.H264,
-      },
-      audio: {
-        codecs: [
-          {
-            samplerate: this.hap.AudioRecordingSamplerate.KHZ_32,
-            type: this.hap.AudioRecordingCodecType.AAC_LC,
-          },
-        ],
-      },
-    };
-
-    const options: CameraControllerOptions = {
-      cameraStreamCount: 5,
-      delegate: this,
-      streamingOptions: streamingOptions,
-      ...(this.recordingDelegate
-        ? {
-          recording: {
-            options: recordingOptions,
-            delegate: this.recordingDelegate,
-          },
-        }
-        : {}),
-    };
-
-    this.controller = new this.hap.CameraController(options);
+  constructor(private readonly options: StreamingDelegateOptions) {
+    this.hap = options.hap;
+    this.log = options.log;
+    this.label = options.label;
   }
 
-  /**
-   * Takes a new source for the streams and snapshots to come (and the HKSV prebuffer).
-   * The two-way audio mode stays: HomeKit got it with the camera controller.
-   */
-  updateSource(source: CameraSource): void {
-    this.streamUrl = source.streamUrl;
-    this.base64auth = source.auth;
-    this.snapshotUrl = source.snapshotUrl;
-    this.twoWayAudioTemplateVars = source.twoWayVars;
-    this.twoWayAudioContext = source.twoWayContext;
-    this.cachedSnapshot = null;
-    this.cachedAt = 0;
-    this.recordingDelegate?.updateSource(source.streamUrl, source.auth);
+  /** How many viewers are watching. */
+  get viewers(): number {
+    return this.sessions.size;
   }
 
-  /** Ends every stream, talkback and recording for good (the accessory is gone, or the host stops). */
+  /** Ends every stream for good (the accessory is gone, or the host stops). */
   dispose(): void {
-    this.isShuttingDown = true;
-    this.context.log.debug(`[${this.cameraName}] Streaming delegate is shutting down`);
-    Object.keys(this.ongoingSessions).forEach((sessionId) => this.stopStream(sessionId));
-    Object.values(this.pendingSessions).forEach((session) => session.returnAudioSplitter?.close());
-    this.pendingSessions = {};
-    this.recordingDelegate?.dispose();
-  }
-
-  stopStream(sessionId: string): void {
-    const session = this.ongoingSessions[sessionId];
-
-    if (session) {
-      if (session.timeout) {
-        clearTimeout(session.timeout);
-      }
-
-      try {
-        session.socket?.close();
-      } catch (error) {
-        this.context.log.error(`[${this.cameraName}] Error occurred closing socket: ${error}`);
-      }
-
-      try {
-        session.mainProcess?.stop();
-      } catch (error) {
-        this.context.log.error(
-          `[${this.cameraName}] Error occurred terminating main FFmpeg process: ${error}`,
-        );
-      }
-
-      try {
-        session.homekitAudioProcess?.stop();
-      } catch (error) {
-        this.context.log.error(
-          `[${this.cameraName}] Error occurred terminating HomeKit audio process: ${error}`,
-        );
-      }
-
-      this.detachReturnAudioStdout(session);
-
-      try {
-        session.loxoneTalkback?.stop();
-      } catch (error) {
-        this.context.log.error(
-          `[${this.cameraName}] Error occurred terminating Loxone talkback session: ${error}`,
-        );
-      }
-
-      try {
-        session.returnProcess?.stop();
-      } catch (error) {
-        this.context.log.error(
-          `[${this.cameraName}] Error occurred terminating two-way audio process: ${error}`,
-        );
-      }
-
-      delete this.ongoingSessions[sessionId];
-      delete this.pendingSessions[sessionId];
-
-      this.context.log.info(`[${this.cameraName}] Stopped video stream.`);
-      return;
+    this.disposed = true;
+    for (const sessionId of [...this.sessions.keys()]) {
+      this.stopStream(sessionId);
     }
-
-    const pendingSession = this.pendingSessions[sessionId];
-    if (pendingSession?.returnAudioSplitter) {
-      pendingSession.returnAudioSplitter.close();
+    for (const session of this.prepared.values()) {
+      session.returnSplitter?.close();
     }
-    delete this.pendingSessions[sessionId];
+    this.prepared.clear();
   }
 
-  forceStopStream(sessionId: string) {
-    this.controller.forceStopStreamingSession(sessionId);
+  // --- Snapshots -------------------------------------------------------------------------------
+
+  handleSnapshotRequest(request: SnapshotRequest, callback: SnapshotRequestCallback): void {
+    this.snapshot().then(
+      (jpeg) => callback(undefined, jpeg),
+      (error: Error) => {
+        // An old picture is better than none: the tile keeps its image while the camera is away.
+        if (this.lastSnapshot) {
+          this.log.debug(`${this.label} Snapshot failed (${error.message}); the last one is shown.`);
+          callback(undefined, this.lastSnapshot);
+        } else {
+          this.log.warn(`${this.label} No snapshot: ${error.message}`);
+          callback(error);
+        }
+      },
+    );
   }
 
-  /** Public snapshot method with internal caching */
-  public async getSnapshot(useCache = true): Promise<Buffer | null> {
-    const now = Date.now();
-
-    if (useCache && this.cachedSnapshot && now - this.cachedAt < this.cacheTtlMs) {
-      this.context.log.debug(`[${this.cameraName}] Snapshot cache hit`);
-      return this.cachedSnapshot;
+  /** A current picture: off the stream when it runs, else over HTTP where the camera has a still, else by opening the stream. */
+  snapshot(): Promise<Buffer> {
+    const running = this.options.source.latest(SNAPSHOT_MAX_AGE_MS);
+    if (running) {
+      this.lastSnapshot = running.jpeg;
+      return Promise.resolve(running.jpeg);
     }
-
-    return this.coalescedSnapshot(640, 360);
-  }
-
-  /** Coalesces concurrent snapshot requests onto a single in-flight fetch. */
-  private coalescedSnapshot(width: number, height: number): Promise<Buffer | null> {
     if (!this.snapshotInFlight) {
-      this.snapshotInFlight = this.produceSnapshot(width, height)
+      const { url, auth } = this.options.snapshot();
+      const still = url ? fetchJpeg(url, auth, SNAPSHOT_TIMEOUT_MS) : Promise.reject(new Error('no still'));
+      this.snapshotInFlight = still
+        .catch(() => this.options.source.fresh(SNAPSHOT_MAX_AGE_MS, SNAPSHOT_TIMEOUT_MS).then((frame) => frame.jpeg))
+        .then((jpeg) => (this.lastSnapshot = jpeg))
         .finally(() => {
           this.snapshotInFlight = undefined;
         });
@@ -360,743 +149,389 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     return this.snapshotInFlight;
   }
 
-  /** Fetches a fresh snapshot: HTTP JPEG first (fast for MJPEG cameras), FFmpeg fallback. Updates the cache. */
-  private async produceSnapshot(width: number, height: number): Promise<Buffer | null> {
-    if (this.snapshotUrl) {
-      try {
-        const snapshot = await this.getSnapshotViaHTTP();
-        if (snapshot) {
-          this.cachedSnapshot = snapshot;
-          this.cachedAt = Date.now();
-          this.context.log.debug(`[${this.cameraName}] Captured snapshot via HTTP`);
-          return snapshot;
-        }
-      } catch (error) {
-        this.context.log.debug(
-          `[${this.cameraName}] HTTP snapshot failed, falling back to FFmpeg: ${error instanceof Error ? error.message : String(error)}`,
-        );
+  // --- Live streams ----------------------------------------------------------------------------
+
+  async prepareStream(request: PrepareStreamRequest, callback: PrepareStreamCallback): Promise<void> {
+    let returnSplitter: RtpSplitter | undefined;
+    try {
+      const utils = cameraUtils();
+      const ipv6 = request.addressVersion === 'ipv6';
+      const [videoReturnPort] = await utils.reservePorts({ count: 1, type: 'udp' });
+      let audioReturnPort: number;
+      if (this.options.audio || this.options.talkbackArguments) {
+        // HomeKit's talkback arrives on the port it also sends its audio RTCP to: the splitter tells them apart.
+        returnSplitter = new utils.RtpSplitter();
+        audioReturnPort = await returnSplitter.portPromise;
+      } else {
+        [audioReturnPort] = await utils.reservePorts({ count: 1, type: 'udp' });
       }
+
+      const videoSsrc = this.hap.CameraController.generateSynchronisationSource();
+      const audioSsrc = this.hap.CameraController.generateSynchronisationSource();
+      this.prepared.set(request.sessionID, {
+        address: request.targetAddress,
+        ipv6,
+        videoPort: request.video.port,
+        videoReturnPort,
+        videoSrtp: Buffer.concat([request.video.srtp_key, request.video.srtp_salt]),
+        videoSsrc,
+        audioPort: request.audio.port,
+        audioReturnPort,
+        audioSrtpKey: request.audio.srtp_key,
+        audioSrtpSalt: request.audio.srtp_salt,
+        audioSsrc,
+        returnSplitter,
+      });
+
+      const response: PrepareStreamResponse = {
+        video: { port: videoReturnPort, ssrc: videoSsrc, srtp_key: request.video.srtp_key, srtp_salt: request.video.srtp_salt },
+        audio: { port: audioReturnPort, ssrc: audioSsrc, srtp_key: request.audio.srtp_key, srtp_salt: request.audio.srtp_salt },
+      };
+      callback(undefined, response);
+    } catch (error) {
+      returnSplitter?.close();
+      this.log.error(`${this.label} Could not prepare a live stream: ${(error as Error).message}`);
+      callback(error as Error);
+    }
+  }
+
+  handleStreamRequest(request: StreamingRequest, callback: StreamRequestCallback): void {
+    switch (request.type) {
+      case this.hap.StreamRequestTypes.START:
+        this.startStream(request as StartStreamRequest).then(() => callback(), (error: Error) => {
+          this.log.error(`${this.label} Live stream did not start: ${error.message}`);
+          this.stopStream(request.sessionID);
+          callback(error);
+        });
+        break;
+      case this.hap.StreamRequestTypes.RECONFIGURE:
+        // HomeKit adapts to the network by asking for another bitrate; the stream keeps what it started with.
+        this.log.debug(`${this.label} Live stream reconfiguration asked for; kept as it is.`);
+        callback();
+        break;
+      case this.hap.StreamRequestTypes.STOP:
+        this.stopStream(request.sessionID);
+        callback();
+        break;
+    }
+  }
+
+  private async startStream(request: StartStreamRequest): Promise<void> {
+    const prepared = this.prepared.get(request.sessionID);
+    if (!prepared || this.disposed) {
+      throw new Error('the session was not prepared');
+    }
+    this.prepared.delete(request.sessionID);
+
+    const session: LiveSession = { closers: [] };
+    this.sessions.set(request.sessionID, session);
+    if (prepared.returnSplitter) {
+      const splitter = prepared.returnSplitter;
+      session.closers.push(() => splitter.close());
     }
 
+    const path = this.options.ffmpeg();
+    const { source } = this.options;
+    const video = request.video;
+    const fps = clamp(Math.min(video.fps || 30, Math.round(source.frameRate)), 5, 30);
+    const width = video.width || 1280;
+    const height = video.height || 720;
+    const floor = BITRATE_FLOOR.find(([pixels]) => width * height >= pixels)![1];
+    const bitrate = Math.max(video.max_bit_rate || 0, floor);
+    const target = `srtp://${prepared.ipv6 ? `[${prepared.address}]` : prepared.address}`;
+    const profile = h264Profile(this.hap, video.profile);
+    const level = h264Level(this.hap, video.level);
+
+    const ffmpeg = new FfmpegProcess({
+      path,
+      label: `${this.label} [live]`,
+      log: this.log,
+      args: [
+        '-hide_banner', '-loglevel', 'error', '-nostats',
+        // The format and rate are given: nothing to probe for (probing costs a second before the first picture).
+        // No `-fflags nobuffer` with it: together they leave the encoder with hardly any frames.
+        '-probesize', '32', '-analyzeduration', '0',
+        '-f', 'mjpeg', '-framerate', `${fps}`, '-i', 'pipe:0',
+        '-an', '-sn', '-dn',
+        '-codec:v', 'libx264',
+        '-preset', 'veryfast', '-tune', 'zerolatency',
+        ...(profile ? ['-profile:v', profile] : []),
+        ...(level ? ['-level:v', level] : []),
+        '-filter:v', videoFilter(width, height),
+        '-r', `${fps}`, // unprobed, the input's rate is not known to the encoder: say it
+        '-pix_fmt', 'yuv420p',
+        '-color_range', 'tv',
+        '-b:v', `${bitrate}k`, '-maxrate', `${bitrate}k`, '-bufsize', `${bitrate * 2}k`,
+        // A key frame every two seconds: a viewer that lost packets has a picture again soon.
+        '-g', `${fps * 2}`, '-keyint_min', `${fps * 2}`, '-sc_threshold', '0', '-bf', '0',
+        '-payload_type', `${video.pt}`,
+        '-ssrc', `${prepared.videoSsrc}`,
+        '-f', 'rtp',
+        '-srtp_out_suite', 'AES_CM_128_HMAC_SHA1_80',
+        '-srtp_out_params', prepared.videoSrtp.toString('base64'),
+        `${target}:${prepared.videoPort}?rtcpport=${prepared.videoPort}&pkt_size=${video.mtu > 0 ? video.mtu : 1316}`,
+      ],
+    });
+    const pump = new FramePump({ source, sink: ffmpeg.stdin, fps });
+    session.closers.push(() => pump.stop(), () => ffmpeg.kill());
+    void ffmpeg.exited.then((exit) => {
+      if (!exit.expected && this.sessions.get(request.sessionID) === session) {
+        this.endStream(request.sessionID);
+      }
+    });
+
+    this.watchViewer(request.sessionID, session, prepared);
+    this.log.info(`${this.label} Live stream started: ${width}x${height}@${fps}, ${bitrate} kbit/s.`);
+
+    if (this.options.audio) {
+      await this.startIntercomAudio(session, prepared, request, path, this.options.audio);
+    } else if (this.options.talkbackArguments) {
+      this.startTalkback(session, prepared, request, path, this.options.talkbackArguments());
+    }
+  }
+
+  /** The intercom's microphone to the viewer, and the viewer's talkback to the intercom's speaker. */
+  private async startIntercomAudio(
+    session: LiveSession,
+    prepared: PreparedSession,
+    request: StartStreamRequest,
+    path: string,
+    audio: IntercomAudio,
+  ): Promise<void> {
+    const encoder = audioEncoderArguments(request, await ffmpegEncoders(path), this.hap);
+    if (this.sessions.get(request.sessionID) !== session) {
+      return; // stopped meanwhile
+    }
+
+    let clock: PcmClock | undefined;
+
+    if (encoder) {
+      const target = `srtp://${prepared.ipv6 ? `[${prepared.address}]` : prepared.address}`;
+      const ffmpeg = new FfmpegProcess({
+        path,
+        label: `${this.label} [live audio]`,
+        log: this.log,
+        args: [
+          '-hide_banner', '-loglevel', 'error', '-nostats',
+          '-probesize', '32', '-analyzeduration', '0',
+          '-f', 's16le', '-ar', `${PCM_RATE}`, '-ac', '1', '-i', 'pipe:0',
+          '-vn', '-sn', '-dn',
+          ...encoder,
+          '-payload_type', `${request.audio.pt}`,
+          '-ssrc', `${prepared.audioSsrc}`,
+          '-f', 'rtp',
+          '-srtp_out_suite', 'AES_CM_128_HMAC_SHA1_80',
+          '-srtp_out_params', Buffer.concat([prepared.audioSrtpKey, prepared.audioSrtpSalt]).toString('base64'),
+          `${target}:${prepared.audioPort}?rtcpport=${prepared.audioPort}&pkt_size=188`,
+        ],
+      });
+      const pcm = new PcmClock(ffmpeg.stdin);
+      clock = pcm;
+      session.closers.push(() => pcm.stop(), () => ffmpeg.kill());
+    } else {
+      this.log.warn(`${this.label} This ffmpeg cannot encode the audio HomeKit asked for (AAC-ELD needs libfdk_aac): no sound.`);
+    }
+
+    const opened: IntercomAudioLine = audio.open((pcm) => clock?.write(pcm));
+    session.closers.push(() => opened.release());
+
+    // Talkback: HomeKit's audio, decoded to PCM, to the intercom's speaker.
+    const pcmOutput = ['-f', 's16le', '-acodec', 'pcm_s16le', '-ac', '1', '-ar', `${PCM_RATE}`, 'pipe:1'];
+    const transcoder = this.returnTranscoder(prepared, request, path, pcmOutput);
+    if (!transcoder) {
+      return;
+    }
+    session.closers.push(() => transcoder.stop());
+    transcoder.start().then(() => {
+      const stdout = (transcoder as unknown as { ffmpegProcess?: { ff?: { stdout?: Readable } } }).ffmpegProcess?.ff?.stdout;
+      if (!stdout) {
+        this.log.warn(`${this.label} Talkback is not available: the return audio cannot be read.`);
+        return;
+      }
+      stdout.on('data', (pcm: Buffer) => opened.speak(pcm));
+    }, (error: Error) => {
+      this.log.warn(`${this.label} Talkback did not start: ${error.message}`);
+    });
+  }
+
+  /** Talkback to a camera that is no Loxone intercom: HomeKit's audio through ffmpeg to wherever the arguments send it. */
+  private startTalkback(
+    session: LiveSession,
+    prepared: PreparedSession,
+    request: StartStreamRequest,
+    path: string,
+    output: string[],
+  ): void {
+    if (!output.length) {
+      return;
+    }
+    const transcoder = this.returnTranscoder(prepared, request, path, output);
+    if (!transcoder) {
+      return;
+    }
+    session.closers.push(() => transcoder.stop());
+    transcoder.start().catch((error: Error) => {
+      this.log.warn(`${this.label} Talkback did not start: ${error.message}`);
+    });
+  }
+
+  private returnTranscoder(
+    prepared: PreparedSession,
+    request: StartStreamRequest,
+    path: string,
+    outputArgs: string[],
+  ): ReturnAudioTranscoder | undefined {
+    if (!prepared.returnSplitter) {
+      return undefined;
+    }
     try {
-      const snapshot = await this.fetchSnapshot(width, height);
-      this.cachedSnapshot = snapshot;
-      this.cachedAt = Date.now();
-      this.context.log.debug(`[${this.cameraName}] Captured snapshot via FFmpeg at ${width}x${height}`);
-      return snapshot;
+      return new (cameraUtils().ReturnAudioTranscoder)({
+        ffmpegPath: path,
+        logger: {
+          error: (message: string) => this.log.debug(`${this.label} [talkback] ${message}`),
+          info: (message: string) => this.log.debug(`${this.label} [talkback] ${message}`),
+        },
+        logLabel: `${this.label} talkback`,
+        outputArgs,
+        returnAudioSplitter: prepared.returnSplitter,
+        prepareStreamRequest: {
+          targetAddress: prepared.address,
+          addressVersion: prepared.ipv6 ? 'ipv6' : 'ipv4',
+          audio: { srtp_key: prepared.audioSrtpKey, srtp_salt: prepared.audioSrtpSalt },
+        },
+        incomingAudioOptions: { ssrc: prepared.audioSsrc, rtcpPort: prepared.audioPort },
+        startStreamRequest: {
+          audio: {
+            codec: request.audio.codec,
+            channel: request.audio.channel,
+            sample_rate: request.audio.sample_rate,
+            pt: request.audio.pt,
+          },
+        },
+      });
     } catch (error) {
-      this.context.log.debug(
-        `[${this.cameraName}] FFmpeg snapshot failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      return null;
+      this.log.warn(`${this.label} Talkback is not available: ${(error as Error).message}`);
+      return undefined;
     }
   }
 
   /**
-   * Get snapshot via direct HTTP request (faster than FFmpeg)
+   * A viewer reports on the video it gets (RTCP) for as long as it watches. One that
+   * stops reporting is gone without saying so (out of range, the app killed): its
+   * stream ends, or ffmpeg would encode for nobody.
    */
-  private async getSnapshotViaHTTP(): Promise<Buffer | null> {
-    const snapshotUrl = this.snapshotUrl;
-    if (!snapshotUrl) {
-      return null;
-    }
-
-    return new Promise((resolve) => {
-      const requestHeaders: Record<string, string> = {};
-      if (this.base64auth) {
-        requestHeaders.Authorization = `Basic ${this.base64auth}`;
+  private watchViewer(sessionId: string, session: LiveSession, prepared: PreparedSession): void {
+    const socket: Socket = createSocket(prepared.ipv6 ? 'udp6' : 'udp4');
+    const arm = (): void => {
+      if (session.watchdog) {
+        clearTimeout(session.watchdog);
       }
-
-      const requestFn = snapshotUrl.startsWith('https://') ? httpsGet : httpGet;
-      const request = requestFn(snapshotUrl, {
-        timeout: 2000,
-        headers: requestHeaders,
-      }, (response) => {
-        if (response.statusCode !== 200) {
-          this.context.log.debug(`[${this.cameraName}] Snapshot HTTP request failed with status ${response.statusCode}`);
-          response.destroy();
-          resolve(null);
-          return;
-        }
-
-        const buffers: Buffer[] = [];
-        let hasError = false;
-
-        response.on('data', (chunk) => {
-          if (!hasError) {
-            buffers.push(chunk);
-          }
-        });
-
-        response.on('end', () => {
-          if (!hasError) {
-            resolve(Buffer.concat(buffers));
-          } else {
-            resolve(null);
-          }
-        });
-
-        response.on('error', (error) => {
-          hasError = true;
-          this.context.log.debug(`[${this.cameraName}] Snapshot HTTP response error: ${error.message}`);
-          resolve(null);
-        });
-      });
-
-      request.on('error', (error) => {
-        this.context.log.debug(`[${this.cameraName}] Snapshot HTTP request error: ${error.message}`);
-        resolve(null);
-      });
-
-      request.on('timeout', () => {
-        this.context.log.debug(`[${this.cameraName}] Snapshot HTTP request timeout`);
-        request.destroy();
-        resolve(null);
-      });
+      session.watchdog = setTimeout(() => {
+        this.log.info(`${this.label} The viewer is gone; ending its live stream.`);
+        this.endStream(sessionId);
+      }, VIEWER_TIMEOUT_MS);
+    };
+    socket.on('message', arm);
+    socket.on('error', (error) => this.log.debug(`${this.label} Viewer watch: ${error.message}`));
+    socket.bind(prepared.videoReturnPort);
+    arm();
+    session.closers.push(() => {
+      if (session.watchdog) {
+        clearTimeout(session.watchdog);
+      }
+      try {
+        socket.close();
+      } catch {
+        // Not bound yet, or closed already.
+      }
     });
   }
 
-  async handleSnapshotRequest(
-    request: SnapshotRequest,
-    callback: SnapshotRequestCallback,
-  ): Promise<void> {
-    this.context.log.debug(`[${this.cameraName}] Snapshot requested: ${request.width} x ${request.height}`);
-
+  /** Ends a stream HomeKit did not end itself, and tells HomeKit. */
+  private endStream(sessionId: string): void {
+    if (!this.sessions.has(sessionId)) {
+      return;
+    }
+    this.stopStream(sessionId);
     try {
-      const snapshot = await this.coalescedSnapshot(request.width, request.height);
-      if (snapshot) {
-        callback(undefined, snapshot);
-        return;
-      }
-
-      // Fall back to the last good frame rather than failing the request outright.
-      if (this.cachedSnapshot) {
-        this.context.log.debug(`[${this.cameraName}] Snapshot failed; serving last cached frame`);
-        callback(undefined, this.cachedSnapshot);
-        return;
-      }
-
-      callback(new Error('Snapshot unavailable'));
+      this.controller?.forceStopStreamingSession(sessionId);
     } catch (error) {
-      this.context.log.error(`[${this.cameraName}] Snapshot error: ${error instanceof Error ? error.message : String(error)}`);
-      callback(error instanceof Error ? error : new Error(String(error)));
+      this.log.debug(`${this.label} Ending the session: ${(error as Error).message}`);
     }
   }
 
-  private fetchSnapshot(width: number, height: number): Promise<Buffer> {
-    return new Promise((resolve, reject) => {
-      const ffmpegArgs = [
-        '-hide_banner',
-        '-loglevel', 'error',
-      ];
-
-      if (this.base64auth) {
-        ffmpegArgs.push('-headers', `Authorization: Basic ${this.base64auth}\r\n`);
+  private stopStream(sessionId: string): void {
+    const prepared = this.prepared.get(sessionId);
+    if (prepared) {
+      prepared.returnSplitter?.close();
+      this.prepared.delete(sessionId);
+    }
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return;
+    }
+    this.sessions.delete(sessionId);
+    for (const close of session.closers.splice(0)) {
+      try {
+        close();
+      } catch (error) {
+        this.log.debug(`${this.label} Closing a live stream: ${(error as Error).message}`);
       }
+    }
+    this.log.info(`${this.label} Live stream stopped.`);
+  }
+}
 
-      ffmpegArgs.push(
-        '-i', `${this.streamUrl}`,
-        '-frames:v', '1',
-        '-an',
-        '-sn',
-        '-dn',
-        '-vf', this.buildSnapshotFilter(width, height),
-        '-f', 'image2',
-        '-vcodec', 'mjpeg',
-        '-',
-      );
+/** ffmpeg's encoder arguments for the audio HomeKit asked for, or undefined when this ffmpeg cannot make it. */
+export function audioEncoderArguments(
+  request: Pick<StartStreamRequest, 'audio'>,
+  encoders: ReadonlySet<string>,
+  hap: Pick<Hap, 'AudioStreamingCodecType'>,
+): string[] | undefined {
+  const { codec, sample_rate: sampleRate, channel, max_bit_rate: maxBitrate, packet_time: packetTime } = request.audio;
+  // The enum's values are the kilohertz themselves (8, 16, 24).
+  const rate = [8, 16, 24].includes(sampleRate) ? sampleRate : 16;
+  const common = ['-ar', `${rate}k`, '-ac', `${Math.max(1, channel || 1)}`, '-b:a', `${Math.max(16, Math.round(maxBitrate || 24))}k`];
 
-      const ffmpeg = spawn(cameraUtils().defaultFfmpegPath, ffmpegArgs, { env: process.env });
+  if (codec === hap.AudioStreamingCodecType.AAC_ELD) {
+    return encoders.has('libfdk_aac')
+      ? ['-codec:a', 'libfdk_aac', '-profile:a', 'aac_eld', '-flags', '+global_header', ...common]
+      : undefined;
+  }
+  if (codec === hap.AudioStreamingCodecType.OPUS) {
+    return encoders.has('libopus')
+      ? ['-codec:a', 'libopus', '-application', 'lowdelay', '-frame_duration', `${packetTime || 20}`, ...common]
+      : undefined;
+  }
+  return undefined;
+}
 
-      let snapshotBuffer = Buffer.alloc(0);
-
-      ffmpeg.stdout.on('data', (data) => {
-        snapshotBuffer = Buffer.concat([snapshotBuffer, data]);
-      });
-
-      ffmpeg.on('error', (error: Error) => {
-        reject(new Error(`FFmpeg process creation failed: ${error.message}`));
-      });
-
-      ffmpeg.stderr.on('data', (data) => {
-        const line = data.toString();
-        if (/error|failed|unable|not found/i.test(line)) {
-          this.context.log.error(`[${this.cameraName}] Snapshot error: ${line.trim()}`);
-        }
-      });
-
-      ffmpeg.on('close', (code, signal) => {
-        if (signal) {
-          reject(new Error(`Snapshot process was killed with signal: ${signal}`));
-        } else if (code === 0) {
-          if (snapshotBuffer.length > 0) {
-            resolve(snapshotBuffer);
-          } else {
-            reject(new Error('Failed to fetch snapshot: buffer is empty'));
-          }
+function fetchJpeg(url: string, auth: string, timeoutMs: number): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const headers: Record<string, string> = auth ? { Authorization: `Basic ${auth}` } : {};
+    const request = (url.toLowerCase().startsWith('https:') ? httpsGet : httpGet)(url, { headers, timeout: timeoutMs }, (response) => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        reject(new Error(`HTTP ${response.statusCode}`));
+        return;
+      }
+      const chunks: Buffer[] = [];
+      response.on('data', (chunk: Buffer) => chunks.push(chunk));
+      response.once('end', () => {
+        const jpeg = Buffer.concat(chunks);
+        if (jpeg.length > 2 && jpeg[0] === 0xff && jpeg[1] === 0xd8) {
+          resolve(jpeg);
         } else {
-          reject(new Error(`Snapshot process exited with code ${code}`));
+          reject(new Error('not a JPEG'));
         }
       });
+      response.once('error', reject);
     });
-  }
-
-  async prepareStream(
-    request: PrepareStreamRequest,
-    callback: PrepareStreamCallback,
-  ) {
-    const videoIncomingPort = await cameraUtils().reservePorts({
-      count: 1,
-    });
-    const videoSSRC = this.hap.CameraController.generateSynchronisationSource();
-
-    let audioIncomingPort = await cameraUtils().reservePorts({
-      count: 1,
-    });
-    const audioSSRC = this.hap.CameraController.generateSynchronisationSource();
-
-    let returnAudioSplitter: RtpSplitter | undefined;
-    if (this.twoWayAudioEnabled) {
-      returnAudioSplitter = new (cameraUtils().RtpSplitter)();
-      audioIncomingPort = [await returnAudioSplitter.portPromise];
-    }
-
-    const sessionInfo: SessionInfo = {
-      address: request.targetAddress,
-      addressVersion: request.addressVersion,
-
-      audioCryptoSuite: request.audio.srtpCryptoSuite,
-      audioPort: request.audio.port,
-      audioSRTP: Buffer.concat([request.audio.srtp_key, request.audio.srtp_salt]),
-      audioSRTPKey: request.audio.srtp_key,
-      audioSRTPSalt: request.audio.srtp_salt,
-      audioSSRC: audioSSRC,
-      audioIncomingPort: audioIncomingPort[0],
-      returnAudioSplitter,
-
-      videoCryptoSuite: request.video.srtpCryptoSuite,
-      videoPort: request.video.port,
-      videoSRTP: Buffer.concat([request.video.srtp_key, request.video.srtp_salt]),
-      videoSSRC: videoSSRC,
-      videoIncomingPort: videoIncomingPort[0],
-    };
-
-    const response: PrepareStreamResponse = {
-      video: {
-        port: sessionInfo.videoIncomingPort,
-        ssrc: videoSSRC,
-        srtp_key: request.video.srtp_key,
-        srtp_salt: request.video.srtp_salt,
-      },
-      audio: {
-        port: sessionInfo.audioIncomingPort,
-        ssrc: audioSSRC,
-        srtp_key: request.audio.srtp_key,
-        srtp_salt: request.audio.srtp_salt,
-      },
-    };
-
-    this.pendingSessions[request.sessionID] = sessionInfo;
-    callback(undefined, response);
-  }
-
-  async handleStreamRequest(
-    request: StreamingRequest,
-    callback: StreamRequestCallback,
-  ) {
-    switch (request.type) {
-      case this.hap.StreamRequestTypes.START: {
-        this.context.log.info(
-          // eslint-disable-next-line max-len
-          `[${this.cameraName}] Started video stream: ${request.video.width}x${request.video.height}, ${request.video.fps} fps, ${request.video.max_bit_rate} kbps`,
-        );
-
-        await this.startStream(request, callback);
-        break;
-      }
-
-      case this.hap.StreamRequestTypes.RECONFIGURE: {
-        this.context.log.debug(
-          `[${this.cameraName}] Reconfigure stream requested:
-          ${request.video.width}x${request.video.height}, ${request.video.fps} fps, ${request.video.max_bit_rate} kbps (Ignored)`,
-        );
-
-        callback();
-        break;
-      }
-
-      case this.hap.StreamRequestTypes.STOP: {
-        this.context.log.debug(`[${this.cameraName}] Stop stream requested`);
-
-        this.stopStream(request.sessionID);
-        callback();
-        break;
-      }
-    }
-  }
-
-  private async startStream(request: StartStreamRequest, callback: StreamRequestCallback) {
-    const sessionInfo = this.pendingSessions[request.sessionID];
-
-    if (!sessionInfo) {
-      this.context.log.error(`[${this.cameraName}] Error finding session information.`);
-      callback(new Error('Error finding session information'));
-      return;
-    }
-
-    const mtu = request.video.mtu > 0 ? request.video.mtu : 1316;
-    const fps = this.clamp(Math.round(request.video.fps || 25), 2, 30);
-    const requestedWidth = Math.round(request.video.width || 1280);
-    const requestedHeight = Math.round(request.video.height || 720);
-    const requestedBitrate = Math.round(request.video.max_bit_rate || 299);
-
-    // HomeKit often requests low preview tiers (e.g. 640x360 @ ~132 kbps).
-    // Enforce a quality floor so doorbell previews stay usable.
-    const minLiveWidth = 960;
-    const minLiveHeight = 540;
-    const minLiveBitrate = 512;
-
-    const targetWidth = this.clamp(Math.max(requestedWidth, minLiveWidth), minLiveWidth, 1920);
-    const targetHeight = this.clamp(Math.max(requestedHeight, minLiveHeight), minLiveHeight, 1080);
-    const videoBitrate = this.clamp(Math.max(requestedBitrate, minLiveBitrate), minLiveBitrate, 4096);
-    const payloadType = request.video.pt || 99;
-    const keyframeInterval = Math.max(1, fps);
-
-    if (
-      requestedWidth !== targetWidth
-      || requestedHeight !== targetHeight
-      || requestedBitrate !== videoBitrate
-    ) {
-      this.context.log.info(
-        `[${this.cameraName}] Live stream quality floor applied: `
-        + `${requestedWidth}x${requestedHeight}@${requestedBitrate}kbps -> `
-        + `${targetWidth}x${targetHeight}@${videoBitrate}kbps`,
-      );
-    }
-
-    const ffmpegArgs = this.buildAuthArgs();
-    ffmpegArgs.push(
-      '-hide_banner',
-      '-use_wallclock_as_timestamps', '1',
-      '-probesize', '32',
-      '-analyzeduration', '0',
-      '-fflags', '+genpts+nobuffer+igndts',
-      '-flags', 'low_delay',
-      '-max_delay', '0',
-      '-i', `${this.streamUrl}`,
-      '-an',
-      '-sn',
-      '-dn',
-      '-codec:v', 'libx264',
-      '-preset', 'veryfast',
-      '-tune', 'zerolatency',
-      '-pix_fmt', 'yuv420p',
-      '-color_range', 'mpeg',
-      '-crf', '22',
-      '-r', `${fps}`,
-      '-g', `${keyframeInterval}`,
-      '-keyint_min', `${keyframeInterval}`,
-      '-sc_threshold', '0',
-      '-bf', '0',
-      // eslint-disable-next-line max-len
-      '-filter:v', `fps=${fps}:round=down,scale='min(${targetWidth},iw)':'min(${targetHeight},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`,
-      '-b:v', `${videoBitrate}k`,
-      '-maxrate', `${videoBitrate}k`,
-      '-bufsize', `${videoBitrate * 2}k`,
-      '-payload_type', `${payloadType}`,
-      '-ssrc', `${sessionInfo.videoSSRC}`,
-      '-f', 'rtp',
-      '-srtp_out_suite', 'AES_CM_128_HMAC_SHA1_80',
-      '-srtp_out_params', sessionInfo.videoSRTP.toString('base64'),
-      `srtp://${sessionInfo.address}:${sessionInfo.videoPort}?rtcpport=${sessionInfo.videoPort}&pkt_size=${mtu}`,
-      '-progress', 'pipe:1',
-    );
-
-    const activeSession: ActiveSession = {};
-
-    activeSession.socket = createSocket(sessionInfo.addressVersion === 'ipv6' ? 'udp6' : 'udp4');
-
-    activeSession.socket.on('error', (err: Error) => {
-      this.context.log.error(`[${this.cameraName}] Socket error: ${err.message}`);
-      this.stopStream(request.sessionID);
-    });
-
-    activeSession.socket.on('message', () => {
-      if (activeSession.timeout) {
-        clearTimeout(activeSession.timeout);
-      }
-      activeSession.timeout = setTimeout(() => {
-        this.context.log.info(`[${this.cameraName}] Device appears to be inactive. Stopping stream.`);
-        this.controller.forceStopStreamingSession(request.sessionID);
-        this.stopStream(request.sessionID);
-      }, request.video.rtcp_interval * 5 * 1000);
-    });
-
-    activeSession.socket.bind(sessionInfo.videoIncomingPort);
-
-    activeSession.mainProcess = new FfmpegStreamingProcess(
-      this.cameraName,
-      request.sessionID,
-      cameraUtils().defaultFfmpegPath,
-      ffmpegArgs,
-      this.context.log,
-      true,
-      this,
-      callback,
-    );
-
-    if (this.twoWayAudioEnabled) {
-      this.startTwoWayAudio(activeSession, sessionInfo, request);
-    }
-
-    this.ongoingSessions[request.sessionID] = activeSession;
-    delete this.pendingSessions[request.sessionID];
-  }
-
-  private startTwoWayAudio(
-    activeSession: ActiveSession,
-    sessionInfo: SessionInfo,
-    request: StartStreamRequest,
-  ): void {
-    if (!sessionInfo.returnAudioSplitter) {
-      this.context.log.warn(`[${this.cameraName}] No RTP splitter available for two-way audio. Skipping talkback setup.`);
-      return;
-    }
-
-    if (this.twoWayAudioMode === 'loxone-intercom-v2') {
-      this.startLoxoneTwoWayAudio(activeSession, sessionInfo, request);
-      return;
-    }
-
-    this.startCustomTwoWayAudio(activeSession, sessionInfo, request);
-  }
-
-  private startCustomTwoWayAudio(
-    activeSession: ActiveSession,
-    sessionInfo: SessionInfo,
-    request: StartStreamRequest,
-  ): void {
-    const outputArgs = this.buildTwoWayAudioOutputArgs();
-    if (!outputArgs.length) {
-      this.context.log.warn(`[${this.cameraName}] Two-way audio output args are empty. Skipping talkback setup.`);
-      return;
-    }
-
-    try {
-      activeSession.returnProcess = this.createReturnAudioTranscoder(
-        sessionInfo,
-        request,
-        outputArgs,
-      );
-
-      void activeSession.returnProcess.start()
-        .then((splitterPort) => {
-          this.context.log.info(
-            `[${this.cameraName}] Two-way audio started (RTP splitter on port ${splitterPort}).`,
-          );
-        })
-        .catch((error: unknown) => {
-          const message = error instanceof Error ? error.message : String(error);
-          this.context.log.error(`[${this.cameraName}] Failed to start two-way audio: ${message}`);
-        });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.context.log.error(`[${this.cameraName}] Could not initialize two-way audio: ${message}`);
-    }
-  }
-
-  private startLoxoneTwoWayAudio(
-    activeSession: ActiveSession,
-    sessionInfo: SessionInfo,
-    request: StartStreamRequest,
-  ): void {
-    const signalingBaseUrl = this.resolveLoxoneSignalingBaseUrl();
-    if (!signalingBaseUrl) {
-      this.context.log.warn(
-        `[${this.cameraName}] Could not resolve Loxone signaling URL. Skipping two-way audio.`,
-      );
-      return;
-    }
-
-    try {
-      const outputArgs = [
-        '-f', 's16le',
-        '-acodec', 'pcm_s16le',
-        '-ac', '1',
-        '-ar', '48000',
-        'pipe:1',
-      ];
-
-      activeSession.returnProcess = this.createReturnAudioTranscoder(
-        sessionInfo,
-        request,
-        outputArgs,
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.context.log.error(`[${this.cameraName}] Could not initialize Loxone return-audio transcoder: ${message}`);
-      return;
-    }
-
-    void activeSession.returnProcess.start()
-      .then(async (splitterPort) => {
-        this.context.log.info(
-          `[${this.cameraName}] Loxone return-audio transcoder started (RTP splitter on port ${splitterPort}).`,
-        );
-
-        const stdout = this.getReturnAudioStdout(activeSession.returnProcess);
-        if (!stdout) {
-          throw new Error('Unable to read PCM output from return-audio transcoder');
-        }
-
-        const talkback = new LoxoneTalkbackSession({
-          log: this.context.log,
-          cameraName: this.cameraName,
-          signalingBaseUrl,
-          username: this.context.settings.username,
-          getToken: () => this.context.communicationToken(),
-          onIncomingPcm: (chunk: Buffer) => this.feedHomeKitIncomingAudio(activeSession, chunk),
-        });
-
-        activeSession.loxoneTalkback = talkback;
-        activeSession.returnAudioStdout = stdout;
-        activeSession.returnAudioStdoutHandler = (chunk: Buffer) => talkback.pushPcmChunk(chunk);
-        stdout.on('data', activeSession.returnAudioStdoutHandler);
-
-        await talkback.start();
-
-        activeSession.homekitAudioProcess = this.createLoxoneIncomingAudioBridge(
-          request.sessionID,
-          sessionInfo,
-          request,
-        );
-
-        this.context.log.info(`[${this.cameraName}] Two-way audio started (Loxone WebRTC talkback).`);
-      })
-      .catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
-        const sessionStillActive = this.ongoingSessions[request.sessionID] === activeSession;
-
-        if (!sessionStillActive || this.isShuttingDown) {
-          this.context.log.debug(`[${this.cameraName}] Loxone two-way audio startup cancelled: ${message}`);
-          return;
-        }
-
-        this.detachReturnAudioStdout(activeSession);
-        activeSession.loxoneTalkback?.stop();
-        activeSession.loxoneTalkback = undefined;
-        activeSession.homekitAudioProcess?.stop();
-        activeSession.homekitAudioProcess = undefined;
-        activeSession.returnProcess?.stop();
-        activeSession.returnProcess = undefined;
-        this.context.log.error(`[${this.cameraName}] Failed to start Loxone two-way audio: ${message}`);
-      });
-  }
-
-  private createLoxoneIncomingAudioBridge(
-    sessionId: string,
-    sessionInfo: SessionInfo,
-    request: StartStreamRequest,
-  ): FfmpegStreamingProcess | undefined {
-    const audioCodec = this.getAudioCodecArgs(request);
-    if (!audioCodec) {
-      this.context.log.debug(
-        `[${this.cameraName}] Unsupported HomeKit audio codec for inbound bridge: ${request.audio.codec}`,
-      );
-      return undefined;
-    }
-
-    const sampleRateKhz = this.resolveAudioSampleRateKhz(request.audio.sample_rate);
-    const audioBitrate = Math.max(16, Math.round(request.audio.max_bit_rate || 24));
-    const channels = Math.max(1, request.audio.channel || 1);
-
-    const ffmpegArgs = [
-      '-hide_banner',
-      '-f', 's16le',
-      '-acodec', 'pcm_s16le',
-      '-ac', '1',
-      '-ar', '48000',
-      '-i', 'pipe:0',
-      '-vn',
-      '-sn',
-      '-dn',
-      ...audioCodec,
-      '-ar', `${sampleRateKhz}k`,
-      '-ac', `${channels}`,
-      '-b:a', `${audioBitrate}k`,
-      '-payload_type', `${request.audio.pt}`,
-      '-ssrc', `${sessionInfo.audioSSRC}`,
-      '-f', 'rtp',
-      '-srtp_out_suite', 'AES_CM_128_HMAC_SHA1_80',
-      '-srtp_out_params', sessionInfo.audioSRTP.toString('base64'),
-      `srtp://${sessionInfo.address}:${sessionInfo.audioPort}?rtcpport=${sessionInfo.audioPort}&pkt_size=188`,
-      '-progress', 'pipe:1',
-    ];
-
-    this.context.log.info(`[${this.cameraName}] Starting Loxone inbound audio bridge to HomeKit.`);
-
-    return new FfmpegStreamingProcess(
-      `${this.cameraName}-audio`,
-      sessionId,
-      cameraUtils().defaultFfmpegPath,
-      ffmpegArgs,
-      this.context.log,
-      true,
-      this,
-      undefined,
-      false,
-    );
-  }
-
-  private getAudioCodecArgs(request: StartStreamRequest): string[] | undefined {
-    switch (request.audio.codec) {
-      case AudioStreamingCodecType.OPUS:
-        return [
-          '-codec:a', 'libopus',
-          '-application', 'lowdelay',
-          '-frame_duration', '20',
-          '-flags', '+global_header',
-        ];
-      case AudioStreamingCodecType.AAC_ELD:
-        return [
-          '-codec:a', 'libfdk_aac',
-          '-profile:a', 'aac_eld',
-          '-flags', '+global_header',
-        ];
-      default:
-        return undefined;
-    }
-  }
-
-  private resolveAudioSampleRateKhz(value: number): number {
-    switch (value) {
-      case AudioStreamingSamplerate.KHZ_8:
-        return 8;
-      case AudioStreamingSamplerate.KHZ_16:
-        return 16;
-      case AudioStreamingSamplerate.KHZ_24:
-      default:
-        return 24;
-    }
-  }
-
-  private feedHomeKitIncomingAudio(session: ActiveSession, chunk: Buffer): void {
-    const stdin = session.homekitAudioProcess?.getStdin();
-    if (!stdin || stdin.destroyed || !chunk.length) {
-      return;
-    }
-
-    try {
-      stdin.write(chunk);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.context.log.debug(`[${this.cameraName}] Failed to write inbound PCM to HomeKit bridge: ${message}`);
-    }
-  }
-
-  private createReturnAudioTranscoder(
-    sessionInfo: SessionInfo,
-    request: StartStreamRequest,
-    outputArgs: string[],
-  ): ReturnAudioTranscoder {
-    return new (cameraUtils().ReturnAudioTranscoder)({
-      ffmpegPath: cameraUtils().defaultFfmpegPath,
-      logger: {
-        error: (log: string): void => this.context.log.error(`[${this.cameraName}] [Talkback] ${log}`),
-        info: (log: string): void => this.context.log.debug(`[${this.cameraName}] [Talkback] ${log}`),
-      },
-      logLabel: `${this.cameraName}-talkback`,
-      outputArgs,
-      returnAudioSplitter: sessionInfo.returnAudioSplitter,
-      prepareStreamRequest: {
-        targetAddress: sessionInfo.address,
-        addressVersion: sessionInfo.addressVersion,
-        audio: {
-          srtp_key: sessionInfo.audioSRTPKey,
-          srtp_salt: sessionInfo.audioSRTPSalt,
-        },
-      },
-      incomingAudioOptions: {
-        ssrc: sessionInfo.audioSSRC,
-        rtcpPort: sessionInfo.audioPort,
-      },
-      startStreamRequest: {
-        audio: {
-          codec: request.audio.codec,
-          channel: request.audio.channel,
-          sample_rate: request.audio.sample_rate,
-          pt: request.audio.pt,
-        },
-      },
-    });
-  }
-
-  private getReturnAudioStdout(returnProcess?: ReturnAudioTranscoder): Readable | undefined {
-    if (!returnProcess) {
-      return undefined;
-    }
-
-    const ffmpegProcess = returnProcess as unknown as {
-      ffmpegProcess?: { ff?: ChildProcessWithoutNullStreams };
-    };
-    return ffmpegProcess.ffmpegProcess?.ff?.stdout;
-  }
-
-  private detachReturnAudioStdout(session: ActiveSession): void {
-    if (session.returnAudioStdout && session.returnAudioStdoutHandler) {
-      session.returnAudioStdout.off('data', session.returnAudioStdoutHandler);
-    }
-    session.returnAudioStdout = undefined;
-    session.returnAudioStdoutHandler = undefined;
-  }
-
-  private resolveLoxoneSignalingBaseUrl(): string | undefined {
-    const contextUrl = this.twoWayAudioContext?.signalingBaseUrl;
-    if (contextUrl) {
-      return contextUrl;
-    }
-
-    try {
-      const parsed = new URL(this.streamUrl);
-      return parsed.origin;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private buildAuthArgs(): string[] {
-    if (!this.base64auth) {
-      return [];
-    }
-
-    return ['-headers', `Authorization: Basic ${this.base64auth}\r\n`];
-  }
-
-  private buildSnapshotFilter(width: number, height: number): string {
-    const safeWidth = this.clamp(Math.round(width || 640), 64, 4096);
-    const safeHeight = this.clamp(Math.round(height || 360), 64, 2160);
-    return `scale='min(${safeWidth},iw)':'min(${safeHeight},ih)':force_original_aspect_ratio=decrease`;
-  }
-
-  private clamp(value: number, min: number, max: number): number {
-    return Math.max(min, Math.min(max, value));
-  }
-
-  private buildTwoWayAudioOutputArgs(): string[] {
-    const raw = this.twoWayAudioOutputArgs;
-    if (!raw) {
-      return [];
-    }
-
-    const cameraHost = extractHost(this.streamUrl);
-    const expanded = raw
-      .replace(/{camera_host}/g, cameraHost ?? '')
-      .replace(/{stream_url}/g, this.streamUrl);
-
-    const withTemplateVars = Object.entries(this.twoWayAudioTemplateVars ?? {})
-      .reduce((acc, [key, value]) => acc.replace(new RegExp(`\\{${key}\\}`, 'g'), value), expanded);
-
-    return tokenizeFfmpegArgs(withTemplateVars);
-  }
-
+    request.once('timeout', () => request.destroy(new Error('timeout')));
+    request.once('error', reject);
+  });
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
 }

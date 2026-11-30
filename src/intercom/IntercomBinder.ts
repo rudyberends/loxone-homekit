@@ -4,6 +4,7 @@ import type { HomeKitAccessory } from '../HomeKitHost';
 import type { IntercomContext } from './IntercomContext';
 import { CameraService, type CameraSource, type TwoWayAudioTemplateVars } from './services/Camera';
 import { CameraMotionSensor } from './services/CameraMotionSensor';
+import type { Service } from 'hap-nodejs';
 import { Doorbell } from './services/Doorbell';
 
 interface IntercomLike extends ControlHandle {
@@ -61,7 +62,7 @@ function bindIntercom(
     disposers.push(
       handle.onState('bell', () => {
         if (handle.bell) {
-          doorbell.triggerDoorbell();
+          doorbell.ring();
         }
       }, { emitCurrent: false }),
     );
@@ -79,28 +80,27 @@ function bindIntercom(
   }
 
   // --- IntercomV2 native motion: bound anew with each binding, as its handle is per structure ---
-  let nativeMotion = false;
+  let nativeMotion: Service | undefined;
   if (isV2) {
-    const disposeMotion = bindNativeMotion(context, accessory, control as IntercomV2Control, client);
-    if (disposeMotion) {
-      nativeMotion = true;
-      disposers.push(disposeMotion);
+    const native = bindNativeMotion(context, accessory, control as IntercomV2Control, client);
+    if (native) {
+      nativeMotion = native.service;
+      disposers.push(native.dispose);
     }
   }
 
   // --- Camera + HKSV: made once per accessory, its source kept current with each binding ---
   let bound = true;
-  const show = (source: CameraSource, snapshotMotion: boolean): void => {
+  const show = (source: CameraSource): void => {
     if (bound) {
-      cameras.show(accessory, source, { triggerDoorbell: () => doorbell.triggerDoorbell() }, snapshotMotion);
+      cameras.show(accessory, source, doorbell, nativeMotion);
     }
   };
   if (isV2) {
-    const snapshotMotion = context.settings.enableHKSV && !nativeMotion;
-    disposers.push(watchV2Camera(context, control as IntercomV2Control, (source) => show(source, snapshotMotion)));
+    disposers.push(watchV2Camera(context, control as IntercomV2Control, show));
   } else {
     void v1CameraSource(context, handle)
-      .then((source) => source && show(source, context.settings.enableHKSV))
+      .then((source) => source && show(source))
       .catch((error) => {
         context.log.warn(`[${control.name}] Camera configuration failed: ${(error as Error).message}`);
       });
@@ -153,13 +153,11 @@ class IntercomCameras {
   /**
    * Gives the accessory its camera at `source`, or points its existing camera there.
    * The camera controller stays: replacing it would reset the user's HKSV settings.
+   *
+   * HKSV records on a motion sensor: the intercom's own where it has one (`nativeMotion`),
+   * else one that tells motion from the camera's pictures.
    */
-  show(
-    accessory: HomeKitAccessory,
-    source: CameraSource,
-    doorbell: { triggerDoorbell: () => void },
-    snapshotMotion: boolean,
-  ): void {
+  show(accessory: HomeKitAccessory, source: CameraSource, doorbell: Doorbell, nativeMotion: Service | undefined): void {
     const existing = this.cameras.get(accessory.UUID);
     if (existing?.accessory === accessory) {
       if (existing.camera.update(source)) {
@@ -172,14 +170,20 @@ class IntercomCameras {
       this.release(existing.accessory);
     }
 
-    const camera = new CameraService(this.context, accessory, source);
-    const motion = snapshotMotion ? new CameraMotionSensor(this.context, accessory, camera, doorbell) : undefined;
+    const { settings } = this.context;
+    // The snapshot sensor needs the camera's stream, and the camera needs the sensor's service: the service comes first.
+    const snapshotMotion = settings.enableHKSV && !nativeMotion;
+    const { MotionSensor } = this.context.hap.Service;
+    const motionService = nativeMotion
+      ?? (snapshotMotion ? accessory.getService(MotionSensor) ?? accessory.addService(MotionSensor) : undefined);
+
+    const camera = new CameraService(this.context, accessory, source, { doorbell: doorbell.service, motion: motionService });
+    const motion = snapshotMotion
+      ? new CameraMotionSensor(this.context, accessory, camera.video, {
+        onMotion: () => settings.motionTriggersDoorbell && doorbell.ring(),
+      })
+      : undefined;
     this.cameras.set(accessory.UUID, { accessory, camera, motion });
-    if (motion) {
-      this.context.log.info(`[${accessory.displayName}] Camera + snapshot motion configured.`);
-    } else {
-      this.context.log.info(`[${accessory.displayName}] Camera configured: ${source.streamUrl}`);
-    }
   }
 
   /** Stops the accessory's camera and snapshot motion: streams, recordings, prebuffer and polling. */
@@ -253,7 +257,7 @@ function watchV2Camera(
       show({
         streamUrl: `http://${address}/mjpg/video.mjpg`,
         auth: Buffer.from(`${context.settings.username}:${context.settings.password}`, 'utf8').toString('base64'),
-        twoWayContext: { mode: 'loxone-intercom-v2', signalingBaseUrl: `http://${address}` },
+        intercomUrl: `http://${address}`,
       });
     }, { emitCurrent: true });
   } catch (error) {
@@ -263,14 +267,14 @@ function watchV2Camera(
 }
 /**
  * Best-effort native motion sensor for an IntercomV2 (a nearby motion control sharing
- * the device UUID prefix). Returns its disposer, or nothing when there is none.
+ * the device UUID prefix). Returns its service and disposer, or nothing when there is none.
  */
 function bindNativeMotion(
   context: IntercomContext,
   accessory: HomeKitAccessory,
   control: IntercomV2Control,
   client: LoxoneClient,
-): (() => void) | undefined {
+): { service: Service; dispose: () => void } | undefined {
   const deviceUuid = control.control.details['deviceUuid'];
   if (typeof deviceUuid !== 'string') {
     return undefined;
@@ -297,9 +301,9 @@ function bindNativeMotion(
   detected.onGet(read);
   context.log.debug(`[${control.name}] Native IntercomV2 motion sensor bound (${best.name}).`);
   if (!best.state('active')) {
-    return () => undefined;
+    return { service, dispose: () => undefined };
   }
-  return best.onState('active', () => detected.updateValue(read()), { emitCurrent: true });
+  return { service, dispose: best.onState('active', () => detected.updateValue(read()), { emitCurrent: true }) };
 }
 
 function motionScore(item: ControlHandle): number {

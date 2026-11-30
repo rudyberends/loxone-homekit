@@ -4,8 +4,7 @@ const crypto = require('node:crypto');
 
 const { AccessoryNameRegistry, sanitizeName } = require('../dist/AccessoryNameRegistry');
 const { normalizeLoxoneConfig, validateLoxoneConnectionConfig } = require('../dist/LoxoneConfig');
-const sdp = require('../dist/intercom/hksv/sdp');
-const rsa = require('../dist/intercom/hksv/rsa');
+const rsa = require('../dist/intercom/webrtc/rsa');
 const ffmpegArgs = require('../dist/intercom/hksv/ffmpegArgs');
 
 // Supporting glue that survives the binding migration: the name registry, the
@@ -67,45 +66,6 @@ test('validateLoxoneConnectionConfig reports missing credentials and invalid por
   ]);
 });
 
-const OFFER_SDP = [
-  'v=0', 'o=- 1 1 IN IP4 0.0.0.0', 's=-', 't=0 0',
-  'a=group:BUNDLE 0 1',
-  'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=mid:0',
-  'm=video 9 UDP/TLS/RTP/SAVPF 96', 'a=mid:1', '',
-].join('\r\n');
-
-const ANSWER_SDP_SWAPPED = [
-  'v=0', 'o=- 2 2 IN IP4 0.0.0.0', 's=-', 't=0 0',
-  'a=group:BUNDLE 1 0',
-  'm=video 9 UDP/TLS/RTP/SAVPF 96', 'a=mid:1',
-  'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=mid:0', '',
-].join('\r\n');
-
-test('sdp helpers split, describe, and permute media sections', () => {
-  assert.equal(sdp.splitSdpSections('no media here'), undefined);
-
-  const parts = sdp.splitSdpSections(OFFER_SDP);
-  assert.equal(parts.mediaSections.length, 2);
-  assert.equal(sdp.describeSdpMlineOrder(OFFER_SDP), 'audio:0,video:1');
-  assert.equal(sdp.describeSdpMlineOrder(ANSWER_SDP_SWAPPED), 'video:1,audio:0');
-
-  assert.equal(sdp.permuteSections(['a']).length, 1);
-  assert.equal(sdp.permuteSections(['a', 'b']).length, 2);
-  assert.equal(sdp.permuteSections(['a', 'b', 'c']).length, 6);
-  assert.equal(sdp.permuteSections(['a', 'b', 'c', 'd', 'e']).length, 0); // capped
-});
-
-test('sdp reordering produces an answer whose m-lines match the offer order', () => {
-  const candidates = sdp.buildReorderedAnswerCandidates(OFFER_SDP, ANSWER_SDP_SWAPPED);
-  assert.ok(candidates.length > 0, 'expected at least one reordered candidate');
-
-  const matching = candidates.find((c) => sdp.describeSdpMlineOrder(c) === 'audio:0,video:1');
-  assert.ok(matching, 'expected a candidate reordered to the offer m-line order');
-  assert.match(matching, /a=group:BUNDLE 0 1/);
-
-  assert.deepEqual(sdp.buildReorderedAnswerCandidates(OFFER_SDP, 'v=0\r\nm=audio 9 RTP 111\r\na=mid:0\r\n'), []);
-});
-
 test('rsa.createRsaPublicKey parses PEM, JWK components, and hex DER', () => {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const jwk = publicKey.export({ format: 'jwk' });
@@ -124,6 +84,13 @@ test('rsa.createRsaPublicKey parses PEM, JWK components, and hex DER', () => {
   assert.equal(roundTrip(rsa.createRsaPublicKey(undefined, undefined, pem)), 'hello', 'PEM text');
   assert.equal(roundTrip(rsa.createRsaPublicKey(jwk.n, jwk.e, undefined)), 'hello', 'JWK n/e components');
   assert.equal(roundTrip(rsa.createRsaPublicKey(undefined, undefined, der.toString('hex'))), 'hello', 'hex DER');
+
+  // What the intercom sends: modulus and exponent as hex ("10001" is 65537), and the certificate that carries the key.
+  const hexModulus = Buffer.from(jwk.n, 'base64url').toString('hex');
+  const fromHex = rsa.createRsaPublicKey(hexModulus, '10001', undefined);
+  assert.equal(fromHex.export({ format: 'jwk' }).e, 'AQAB', 'a hex exponent is not read as decimal');
+  assert.equal(roundTrip(fromHex), 'hello', 'hex modulus and exponent');
+  assert.equal(roundTrip(rsa.createRsaPublicKey('00', '10001', pem)), 'hello', 'the full key is preferred over the components');
 
   assert.throws(() => rsa.createRsaPublicKey(undefined, undefined, undefined));
 });
