@@ -1,7 +1,6 @@
 import type { SmokeAlarmControl } from 'loxone-ts-client';
 import type { BindingTable } from '../CharacteristicBinding';
 
-const SMOKE = 0x01;
 const WATER = 0x02;
 
 const isActive = (a: SmokeAlarmControl): boolean => (a.level ?? 0) >= 1;
@@ -10,8 +9,8 @@ const hasCause = (a: SmokeAlarmControl, bit: number): boolean => ((a.alarmCause 
 /**
  * A SmokeAlarm split across HomeKit sensors: smoke → SmokeSensor, water →
  * LeakSensor. `level >= 1` means an alarm; `alarmCause` is a bitmask of what
- * tripped. A smoke-only device treats any alarm as smoke; a combined device
- * requires the matching cause bit.
+ * tripped (smoke, water, temperature, arc fault). A smoke-only device treats any alarm
+ * as smoke; a combined device shows water on the leak sensor and everything else as smoke.
  */
 export function smokeAlarmBindings(kind: 'smoke' | 'water', monitorsWater: boolean): BindingTable<SmokeAlarmControl> {
   if (kind === 'water') {
@@ -23,7 +22,9 @@ export function smokeAlarmBindings(kind: 'smoke' | 'water', monitorsWater: boole
   }
   return [{
     char: 'SmokeDetected',
-    get: (a) => (monitorsWater ? isActive(a) && hasCause(a, SMOKE) : isActive(a)),
+    // On a device that also watches for water, an alarm is smoke unless water is all that caused it:
+    // heat and arc faults are fire too, and the cause may not have arrived with the alarm yet.
+    get: (a) => (monitorsWater ? isActive(a) && (a.alarmCause ?? 0) !== WATER : isActive(a)),
     subscribeTo: ['level', 'alarmCause'],
   }];
 }

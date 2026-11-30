@@ -520,6 +520,10 @@ test('smokeAlarmBindings decodes smoke-only vs combined cause bits', () => {
   const smokeCombined = smokeAlarmBindings('smoke', true)[0];
   assert.equal(smokeCombined.get({ level: 2, alarmCause: 0x01 }), true, 'smoke cause bit set');
   assert.equal(smokeCombined.get({ level: 2, alarmCause: 0x02 }), false, 'water cause only → smoke off');
+  assert.equal(smokeCombined.get({ level: 2, alarmCause: 0x04 }), true, 'heat is fire too');
+  assert.equal(smokeCombined.get({ level: 2, alarmCause: 0x08 }), true, 'so is an arc fault');
+  assert.equal(smokeCombined.get({ level: 2, alarmCause: 0x03 }), true, 'smoke and water at once');
+  assert.equal(smokeCombined.get({ level: 2 }), true, 'an alarm whose cause has not arrived yet');
 
   const water = smokeAlarmBindings('water', true)[0];
   assert.equal(water.get({ level: 2, alarmCause: 0x02 }), true);
