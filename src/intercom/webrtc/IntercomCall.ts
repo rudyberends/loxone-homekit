@@ -262,7 +262,11 @@ export class IntercomCall {
     this.sink = sink;
   }
 
-  /** One 10 ms frame to the speaker per tick: the audio source takes exactly that, at the pace it is played. */
+  /**
+   * One 10 ms frame to the speaker per tick: the audio source takes exactly that, at the
+   * pace it is played. With nothing to say the frame is silence: an intercom that gets no
+   * audio from its caller for some eight seconds stops sending its own and drops the call.
+   */
   private playFrame(): void {
     const source = this.source;
     if (!source) {
@@ -272,11 +276,10 @@ export class IntercomCall {
     const count = this.speakerQueue.length > 6 ? 2 : 1;
     for (let played = 0; played < count; played++) {
       const frame = this.speakerQueue.shift();
-      if (!frame) {
-        return;
-      }
       const samples = new Int16Array(FRAME_BYTES / 2);
-      Buffer.from(samples.buffer).set(frame);
+      if (frame) {
+        Buffer.from(samples.buffer).set(frame);
+      }
       try {
         source.onData({ samples, sampleRate: PCM_RATE, bitsPerSample: 16, channelCount: 1, numberOfFrames: samples.length });
       } catch (error) {
