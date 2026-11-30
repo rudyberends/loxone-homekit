@@ -12,6 +12,7 @@ const { ffmpegEncoders } = require('../dist/intercom/media/Ffmpeg');
 const { RecordingDelegate, recordingArguments, videoFilter } = require('../dist/intercom/hksv/RecordingDelegate');
 const { audioEncoderArguments } = require('../dist/intercom/hksv/StreamingDelegate');
 const { IntercomSignaling } = require('../dist/intercom/webrtc/IntercomSignaling');
+const { changedShare, isMotion } = require('../dist/intercom/services/CameraMotionSensor');
 
 // The intercom's media path without an intercom: the pure parts on made-up bytes, and
 // the pipeline (camera stream → prebuffer → HKSV fragments) against a local MJPEG
@@ -101,6 +102,21 @@ test('microphone audio is brought to 16 kHz mono, whatever the intercom delivers
   const stereo = Int16Array.from([100, 300, -200, -400]);
   assert.deepEqual([...new Int16Array(toPcm(stereo, PCM_RATE, 2).buffer.slice(0, 4))], [200, -300]);
   assert.equal(toPcm(new Int16Array(480), 48000, 1).length, 160 * 2);
+});
+
+test('motion is a part of the picture that changed: not noise, and not the light going on', () => {
+  const cells = 64 * 36;
+  const still = Buffer.alloc(cells, 100);
+  const noisy = Buffer.from(still.map((value, index) => value + (index % 3) * 4)); // every cell a little off
+  assert.equal(isMotion(changedShare(still, noisy)), false, 'sensor noise and a change of JPEG quality');
+
+  const somebody = Buffer.from(still);
+  somebody.fill(30, 500, 560); // 60 of 2304 cells: a figure at the door
+  assert.equal(isMotion(changedShare(still, somebody)), true);
+
+  const lightsOn = Buffer.alloc(cells, 200);
+  assert.equal(isMotion(changedShare(still, lightsOn)), false, 'the whole picture at once is the light');
+  assert.equal(changedShare(still, still), 0);
 });
 
 const RECORDING = {

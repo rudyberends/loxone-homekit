@@ -21,8 +21,9 @@ export class Doorbell {
     this.service.getCharacteristic(Characteristic.ProgrammableSwitchEvent).onGet(() => null);
   }
 
-  ring(): void {
-    this.context.log.info(`[${this.accessory.displayName}] The doorbell rings.`);
+  /** @param cause what rang it, for the log (`the bell`, `motion`). */
+  ring(cause: string): void {
+    this.context.log.info(`[${this.accessory.displayName}] The doorbell rings (${cause}).`);
     const event = this.context.hap.Characteristic.ProgrammableSwitchEvent;
     this.service.updateCharacteristic(event, event.SINGLE_PRESS);
   }

@@ -48,11 +48,10 @@ outputs are switches, and its camera gives live view, snapshots and HomeKit Secu
 
 | Option | Meaning |
 | --- | --- |
-| `enableHKSV` | HomeKit Secure Video: recordings with a 4 s prebuffer, triggered by the intercom's motion sensor, or else by motion told from the camera's pictures. |
+| `enableHKSV` | HomeKit Secure Video: recordings with a 4 s prebuffer, triggered by the intercom's motion sensor, or else by motion told from the camera's pictures (compared twice a second, over the whole picture; HomeKit's own activity zones and person detection then decide what it keeps and tells you). |
 | `Advanced.EnableTwoWayAudio` | Sound. A Loxone Intercom (Gen 2): its microphone in live view and HomeKit's talk button to its speaker, over WebRTC. The intercom is in a call while somebody watches. Another camera: talkback through `Advanced.TwoWayAudioOutputArgs`. |
 | `Advanced.RecordingAudio` | Recordings carry the door's sound (Gen 2, with the above on). Each recording then opens a call to the intercom. Off: a silent track. |
 | `Advanced.MotionTriggersDoorbell` | Motion told from the pictures also rings the doorbell. |
-| `Advanced.JpegHeaderSize` | Bytes of a JPEG that are header, left out when comparing picture sizes for motion. |
 | `Advanced.FfmpegPath` | The ffmpeg to run, when not the one `@homebridge/camera-utils` brings. It needs `libx264`; live sound needs `libfdk_aac` (AAC-ELD) or `libopus`. |
 
 The camera is read over one MJPEG connection, shared by everything that needs pictures, and

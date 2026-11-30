@@ -146,6 +146,14 @@ test('the intercom is a video doorbell: the bell rings it, and HKSV records on i
   control.bell = true;
   control.set('bell', true);
   assert.deepEqual(presses, [hap.Characteristic.ProgrammableSwitchEvent.SINGLE_PRESS]);
+  // The state arrives again while the bell still rings: that is no second press.
+  control.set('bell', true);
+  assert.equal(presses.length, 1);
+  control.bell = false;
+  control.set('bell', false);
+  control.bell = true;
+  control.set('bell', true);
+  assert.equal(presses.length, 2, 'the next press rings again');
 
   // The snapshot motion sensor is the one linked to the recording management: HomeKit records on it,
   // and switches it off with the camera (StatusActive).

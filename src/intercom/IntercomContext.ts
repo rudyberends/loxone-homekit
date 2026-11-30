@@ -36,7 +36,7 @@ export interface IntercomSettings {
   readonly ffmpegPath?: string;
   /** A snapshot-motion event also rings the doorbell. */
   readonly motionTriggersDoorbell: boolean;
-  /** Bytes of a snapshot that are JPEG header, left out when comparing snapshot sizes. */
+  /** No longer used: motion is told by comparing pictures, not their sizes. Kept so existing configs stay valid. */
   readonly jpegHeaderSize: number;
 }
 

@@ -58,12 +58,16 @@ function bindIntercom(
 
   // --- Doorbell (primary service), rung by the `bell` state ---
   const doorbell = new Doorbell(context, accessory);
+  // A press is the bell going from silent to ringing: the state can arrive again while it rings.
+  let ringing = Boolean(handle.bell);
   try {
     disposers.push(
       handle.onState('bell', () => {
-        if (handle.bell) {
-          doorbell.ring();
+        const now = Boolean(handle.bell);
+        if (now && !ringing) {
+          doorbell.ring('the bell');
         }
+        ringing = now;
       }, { emitCurrent: false }),
     );
   } catch (error) {
@@ -180,7 +184,7 @@ class IntercomCameras {
     const camera = new CameraService(this.context, accessory, source, { doorbell: doorbell.service, motion: motionService });
     const motion = snapshotMotion
       ? new CameraMotionSensor(this.context, accessory, camera.video, {
-        onMotion: () => settings.motionTriggersDoorbell && doorbell.ring(),
+        onMotion: () => settings.motionTriggersDoorbell && doorbell.ring('motion, as configured'),
       })
       : undefined;
     this.cameras.set(accessory.UUID, { accessory, camera, motion });
