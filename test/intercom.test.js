@@ -95,3 +95,33 @@ test('IntercomV2 native motion is bound anew with each binding, and the old one 
   disposeSecond();
   assert.equal(motionB.listenerCount('active'), 0);
 });
+
+/** The streaming delegate behind an accessory's camera controller (hap-nodejs internals, for inspection). */
+function cameraDelegate(accessory) {
+  return accessory.activeCameraController?.delegate;
+}
+
+test('an IntercomV2 that gets a new address keeps its camera and streams from there', () => {
+  const binder = new IntercomBinder(context());
+  const accessory = new hap.Accessory('Voordeur', hap.uuid.generate('aaaa-0001'));
+  const { control, client } = intercomV2([], '192.0.2.10');
+
+  const dispose = binder.bind(accessory, control, client, true);
+  const controller = accessory.activeCameraController;
+  assert.ok(controller, 'a camera on the first address');
+  assert.equal(cameraDelegate(accessory).streamUrl, 'http://192.0.2.10/mjpg/video.mjpg');
+
+  // The intercom's DHCP lease changes: the `address` state brings the new one.
+  control.address = '192.0.2.20';
+  control.set('address', '192.0.2.20');
+  assert.equal(accessory.activeCameraController, controller, 'the same controller (HKSV settings kept)');
+  assert.equal(cameraDelegate(accessory).streamUrl, 'http://192.0.2.20/mjpg/video.mjpg');
+  assert.equal(cameraDelegate(accessory).twoWayAudioContext.signalingBaseUrl, 'http://192.0.2.20');
+
+  // A Loxone Config change re-binds with the address the fresh handle has.
+  dispose();
+  const rebound = intercomV2([], '192.0.2.30');
+  binder.bind(accessory, rebound.control, rebound.client, true);
+  assert.equal(accessory.activeCameraController, controller);
+  assert.equal(cameraDelegate(accessory).streamUrl, 'http://192.0.2.30/mjpg/video.mjpg');
+});

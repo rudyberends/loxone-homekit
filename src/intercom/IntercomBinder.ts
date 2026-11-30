@@ -2,12 +2,9 @@ import type { ControlHandle, IntercomControl, IntercomSecuredDetails, IntercomV2
 import { sanitizeName } from '../AccessoryNameRegistry';
 import type { HomeKitAccessory } from '../HomeKitHost';
 import type { IntercomContext } from './IntercomContext';
-import { CameraService, type TwoWayAudioContext, type TwoWayAudioTemplateVars } from './services/Camera';
+import { CameraService, type CameraSource, type TwoWayAudioTemplateVars } from './services/Camera';
 import { CameraMotionSensor } from './services/CameraMotionSensor';
 import { Doorbell } from './services/Doorbell';
-
-/** Accessories whose camera controller has already been configured (configure once, not per rebuild). */
-const camerasConfigured = new WeakSet<HomeKitAccessory>();
 
 interface IntercomLike extends ControlHandle {
   bell?: boolean;
@@ -20,13 +17,17 @@ interface IntercomLike extends ControlHandle {
  * through its {@link IntercomContext}.
  */
 export class IntercomBinder {
-  constructor(private readonly context: IntercomContext) {}
+  private readonly cameras: IntercomCameras;
+
+  constructor(private readonly context: IntercomContext) {
+    this.cameras = new IntercomCameras(context);
+  }
 
   /**
    * Binds an Intercom/IntercomV2 onto its accessory: a Doorbell (rung by the `bell`
-   * state), the door-release sub-controls as switches, and — once — the camera +
-   * HKSV controller. The camera stream is derived from the typed handle's
-   * `securedDetails()` (V1) or `address` (V2). Returns a disposer.
+   * state), the door-release sub-controls as switches, and the camera + HKSV
+   * controller: made once per accessory, then pointed at the stream the typed
+   * handle gives now, its `securedDetails()` (V1) or `address` (V2). Returns a disposer.
    *
    * NOTE: the camera/HKSV path cannot be unit/CI-verified — verify against a real
    * intercom in a running Homebridge.
@@ -37,12 +38,13 @@ export class IntercomBinder {
     client: LoxoneClient,
     isV2: boolean,
   ): () => void {
-    return bindIntercom(this.context, accessory, control, client, isV2);
+    return bindIntercom(this.context, this.cameras, accessory, control, client, isV2);
   }
 }
 
 function bindIntercom(
   context: IntercomContext,
+  cameras: IntercomCameras,
   accessory: HomeKitAccessory,
   control: IntercomControl | IntercomV2Control,
   client: LoxoneClient,
@@ -84,19 +86,28 @@ function bindIntercom(
     }
   }
 
-  // --- Camera + HKSV (configure once per accessory) ---
-  if (!camerasConfigured.has(accessory)) {
-    const doorbellTrigger = { triggerDoorbell: () => doorbell.triggerDoorbell() };
-    if (isV2) {
-      disposers.push(configureV2Camera(context, accessory, control as IntercomV2Control, doorbellTrigger, nativeMotion));
-    } else {
-      void configureV1Camera(context, accessory, handle, doorbellTrigger).catch((error) => {
+  // --- Camera + HKSV: made once per accessory, its source kept current with each binding ---
+  let bound = true;
+  const show = (source: CameraSource, snapshotMotion: boolean): void => {
+    if (bound) {
+      cameras.show(accessory, source, { triggerDoorbell: () => doorbell.triggerDoorbell() }, snapshotMotion);
+    }
+  };
+  if (isV2) {
+    const snapshotMotion = context.settings.enableHKSV && !nativeMotion;
+    disposers.push(watchV2Camera(context, control as IntercomV2Control, (source) => show(source, snapshotMotion)));
+  } else {
+    void v1CameraSource(context, handle)
+      .then((source) => source && show(source, context.settings.enableHKSV))
+      .catch((error) => {
         context.log.warn(`[${control.name}] Camera configuration failed: ${(error as Error).message}`);
       });
-    }
   }
 
-  return () => disposers.forEach((dispose) => dispose());
+  return () => {
+    bound = false;
+    disposers.forEach((dispose) => dispose());
+  };
 }
 
 function bindDoorReleaseSwitch(context: IntercomContext, accessory: HomeKitAccessory, sub: ControlHandle): () => void {
@@ -122,17 +133,49 @@ function bindDoorReleaseSwitch(context: IntercomContext, accessory: HomeKitAcces
   return () => undefined;
 }
 
-async function configureV1Camera(
-  context: IntercomContext,
-  accessory: HomeKitAccessory,
-  handle: IntercomLike,
-  doorbellTrigger: { triggerDoorbell: () => void },
-): Promise<void> {
+/** The camera on each intercom accessory: made once, pointed at the current source on each binding. */
+class IntercomCameras {
+  private readonly cameras = new Map<string, { accessory: HomeKitAccessory; camera: CameraService }>();
+
+  constructor(private readonly context: IntercomContext) {}
+
+  /**
+   * Gives the accessory its camera at `source`, or points its existing camera there.
+   * The camera controller stays: replacing it would reset the user's HKSV settings.
+   */
+  show(
+    accessory: HomeKitAccessory,
+    source: CameraSource,
+    doorbell: { triggerDoorbell: () => void },
+    snapshotMotion: boolean,
+  ): void {
+    const existing = this.cameras.get(accessory.UUID);
+    if (existing?.accessory === accessory) {
+      if (existing.camera.update(source)) {
+        this.context.log.info(`[${accessory.displayName}] Camera moved to ${source.streamUrl}`);
+      }
+      return;
+    }
+
+    const camera = new CameraService(this.context, accessory, source);
+    this.cameras.set(accessory.UUID, { accessory, camera });
+    if (snapshotMotion) {
+      // eslint-disable-next-line no-new -- registers its own polling + characteristics on the accessory
+      new CameraMotionSensor(this.context, accessory, camera, doorbell);
+      this.context.log.info(`[${accessory.displayName}] Camera + snapshot motion configured.`);
+    } else {
+      this.context.log.info(`[${accessory.displayName}] Camera configured: ${source.streamUrl}`);
+    }
+  }
+}
+
+/** An Intercom (V1/XL, or a third-party camera)'s stream, from its secured details. */
+async function v1CameraSource(context: IntercomContext, handle: IntercomLike): Promise<CameraSource | undefined> {
   const secured = await handle.securedDetails();
   const videoInfo = secured?.videoInfo;
   if (!videoInfo) {
     context.log.debug(`[${handle.name}] No videoInfo in securedDetails; camera not configured.`);
-    return;
+    return undefined;
   }
 
   const user = typeof videoInfo.user === 'string' ? videoInfo.user : '';
@@ -164,69 +207,34 @@ async function configureV1Camera(
 
   if (!streamUrl) {
     context.log.warn(`[${handle.name}] No usable stream URL for intercom.`);
-    return;
+    return undefined;
   }
-
-  initializeCamera(context, accessory, streamUrl, snapshotUrl, auth, doorbellTrigger, buildTwoWayVars(secured), undefined);
+  return { streamUrl, snapshotUrl, auth, twoWayVars: buildTwoWayVars(secured) };
 }
 
-function configureV2Camera(
+/** Calls `show` with an IntercomV2's stream whenever its LAN address (the `address` state) arrives or changes. */
+function watchV2Camera(
   context: IntercomContext,
-  accessory: HomeKitAccessory,
   control: IntercomV2Control,
-  doorbellTrigger: { triggerDoorbell: () => void },
-  nativeMotion: boolean,
+  show: (source: CameraSource) => void,
 ): () => void {
-  // The V2 LAN IP arrives asynchronously via the `address` state.
-  const handle = control as IntercomLike;
   try {
     return control.onState('address', () => {
-      if (camerasConfigured.has(accessory)) {
-        return;
-      }
-      const address = normalizeAddress((control as IntercomV2Control).address);
+      const address = normalizeAddress(control.address);
       if (!address) {
         return;
       }
-      const auth = Buffer.from(`${context.settings.username}:${context.settings.password}`, 'utf8').toString('base64');
-      const streamUrl = `http://${address}/mjpg/video.mjpg`;
-      const twoWayContext: TwoWayAudioContext = { mode: 'loxone-intercom-v2', signalingBaseUrl: `http://${address}` };
-
-      const useSnapshotMotion = context.settings.enableHKSV && !nativeMotion;
-      initializeCamera(context, accessory, streamUrl, undefined, auth, doorbellTrigger, undefined, twoWayContext, useSnapshotMotion);
+      show({
+        streamUrl: `http://${address}/mjpg/video.mjpg`,
+        auth: Buffer.from(`${context.settings.username}:${context.settings.password}`, 'utf8').toString('base64'),
+        twoWayContext: { mode: 'loxone-intercom-v2', signalingBaseUrl: `http://${address}` },
+      });
     }, { emitCurrent: true });
   } catch (error) {
-    context.log.warn(`[${handle.name}] No address state for IntercomV2 (${(error as Error).message})`);
+    context.log.warn(`[${control.name}] No address state for IntercomV2 (${(error as Error).message})`);
     return () => undefined;
   }
 }
-
-function initializeCamera(
-  context: IntercomContext,
-  accessory: HomeKitAccessory,
-  streamUrl: string,
-  snapshotUrl: string | undefined,
-  auth: string,
-  doorbellTrigger: { triggerDoorbell: () => void },
-  twoWayVars: TwoWayAudioTemplateVars | undefined,
-  twoWayContext: TwoWayAudioContext | undefined,
-  enableSnapshotMotion = context.settings.enableHKSV,
-): void {
-  if (camerasConfigured.has(accessory)) {
-    return;
-  }
-  camerasConfigured.add(accessory);
-
-  const camera = new CameraService(context, accessory, streamUrl, snapshotUrl, auth, twoWayVars, twoWayContext);
-  if (enableSnapshotMotion) {
-    // eslint-disable-next-line no-new -- registers its own polling + characteristics on the accessory
-    new CameraMotionSensor(context, accessory, camera, doorbellTrigger);
-    context.log.info(`[${accessory.displayName}] Camera + snapshot motion configured.`);
-  } else {
-    context.log.info(`[${accessory.displayName}] Camera configured: ${streamUrl}`);
-  }
-}
-
 /**
  * Best-effort native motion sensor for an IntercomV2 (a nearby motion control sharing
  * the device UUID prefix). Returns its disposer, or nothing when there is none.

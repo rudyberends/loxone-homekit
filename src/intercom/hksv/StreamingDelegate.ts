@@ -23,7 +23,6 @@ import {
   StreamRequestCallback,
   PrepareStreamResponse,
   StartStreamRequest,
-  CameraRecordingDelegate,
 } from 'hap-nodejs';
 
 import type { ReturnAudioTranscoder, RtpSplitter } from '@homebridge/camera-utils';
@@ -31,7 +30,7 @@ import type { ReturnAudioTranscoder, RtpSplitter } from '@homebridge/camera-util
 import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
 import { createSocket, Socket } from 'dgram';
 import { Readable } from 'stream';
-import type { TwoWayAudioContext } from '../services/Camera';
+import type { CameraSource, TwoWayAudioContext } from '../services/Camera';
 import { FfmpegStreamingProcess, StreamingDelegate as FfmpegStreamingDelegate } from './FfmpegStreamingProcess';
 import { LoxoneTalkbackSession } from './LoxoneTalkback';
 import { RecordingDelegate } from './RecordingDelegate';
@@ -86,15 +85,15 @@ type TwoWayAudioMode = 'disabled' | 'custom-args' | 'loxone-intercom-v2';
 
 export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreamingDelegate {
   public readonly controller: CameraController;
-  public readonly recordingDelegate: CameraRecordingDelegate | undefined;
-  private readonly streamUrl: string;
-  private readonly base64auth: string;
+  public readonly recordingDelegate: RecordingDelegate | undefined;
+  private streamUrl: string;
+  private base64auth: string;
   private readonly cameraName: string;
   private readonly twoWayAudioEnabled: boolean;
   private readonly twoWayAudioMode: TwoWayAudioMode;
   private readonly twoWayAudioOutputArgs?: string;
-  private readonly twoWayAudioTemplateVars?: Record<string, string>;
-  private readonly twoWayAudioContext?: TwoWayAudioContext;
+  private twoWayAudioTemplateVars?: Record<string, string>;
+  private twoWayAudioContext?: TwoWayAudioContext;
 
   private pendingSessions: { [index: string]: SessionInfo } = {};
   private ongoingSessions: { [index: string]: ActiveSession } = {};
@@ -111,21 +110,16 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
 
   constructor(
       private readonly context: IntercomContext,
-      streamUrl: string,
-      base64auth: string,
+      source: CameraSource,
       cameraName: string,
-      snapshotUrl?: string,
-      twoWayAudioTemplateVars?: Record<string, string>,
-      twoWayAudioContext?: TwoWayAudioContext,
   ) {
-    //this.camera = camera;
     this.hap = this.context.hap;
-    this.streamUrl = streamUrl;
-    this.base64auth = base64auth;
+    this.streamUrl = source.streamUrl;
+    this.base64auth = source.auth;
     this.cameraName = cameraName;
-    this.snapshotUrl = snapshotUrl;
-    this.twoWayAudioTemplateVars = twoWayAudioTemplateVars;
-    this.twoWayAudioContext = twoWayAudioContext;
+    this.snapshotUrl = source.snapshotUrl;
+    this.twoWayAudioTemplateVars = source.twoWayVars;
+    this.twoWayAudioContext = source.twoWayContext;
     this.twoWayAudioOutputArgs = this.context.settings.twoWayAudioOutputArgs;
     const isTwoWayEnabledInConfig = this.context.settings.enableTwoWayAudio;
     const useLoxoneAutoMode = isTwoWayEnabledInConfig && this.twoWayAudioContext?.mode === 'loxone-intercom-v2';
@@ -259,6 +253,21 @@ export class streamingDelegate implements CameraStreamingDelegate, FfmpegStreami
     };
 
     this.controller = new this.hap.CameraController(options);
+  }
+
+  /**
+   * Takes a new source for the streams and snapshots to come (and the HKSV prebuffer).
+   * The two-way audio mode stays: HomeKit got it with the camera controller.
+   */
+  updateSource(source: CameraSource): void {
+    this.streamUrl = source.streamUrl;
+    this.base64auth = source.auth;
+    this.snapshotUrl = source.snapshotUrl;
+    this.twoWayAudioTemplateVars = source.twoWayVars;
+    this.twoWayAudioContext = source.twoWayContext;
+    this.cachedSnapshot = null;
+    this.cachedAt = 0;
+    this.recordingDelegate?.updateSource(source.streamUrl, source.auth);
   }
 
   stopStream(sessionId: string): void {

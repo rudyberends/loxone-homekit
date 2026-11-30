@@ -122,8 +122,8 @@ export class RecordingDelegate implements CameraRecordingDelegate {
   private readonly hap: Hap;
   private readonly log: HostLogger;
   private readonly videoProcessor: string;
-  private readonly streamUrl: string;
-  private readonly base64auth: string;
+  private streamUrl: string;
+  private base64auth: string;
   private readonly cameraName: string;
 
   private preBufferSession?: Mp4Session;
@@ -188,6 +188,33 @@ export class RecordingDelegate implements CameraRecordingDelegate {
       this.stopPreBuffer();
     }
     return Promise.resolve();
+  }
+
+  /**
+   * Takes a new stream for the prebuffer and the recordings to come. A running
+   * prebuffer reads the old stream, so it restarts on the new one.
+   */
+  updateSource(streamUrl: string, base64auth: string): void {
+    if (streamUrl === this.streamUrl && base64auth === this.base64auth) {
+      return;
+    }
+    this.streamUrl = streamUrl;
+    this.base64auth = base64auth;
+    // Let a prebuffer that is starting finish first, or it would come up on the old stream.
+    void (this.preBufferInitPromise ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => {
+        if (!this.preBufferSession || this.shuttingDown) {
+          return;
+        }
+        this.log.info(`[${this.cameraName}] Stream moved; restarting prebuffer on ${this.streamUrl}`);
+        this.stopPreBuffer();
+        if (this.recordingActive) {
+          void this.startPreBuffer().catch((error) => {
+            this.log.warn(`[${this.cameraName}] Failed to restart prebuffer: ${error}`, this.streamUrl);
+          });
+        }
+      });
   }
 
   private stopPreBuffer(): void {

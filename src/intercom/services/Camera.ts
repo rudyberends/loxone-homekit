@@ -10,6 +10,21 @@ export type TwoWayAudioContext = {
   signalingBaseUrl?: string;
 };
 
+/** Where a camera's video comes from. */
+export interface CameraSource {
+  streamUrl: string;
+  snapshotUrl?: string;
+  /** Basic auth as base64 `user:pass` ('' for none). */
+  auth: string;
+  twoWayVars?: TwoWayAudioTemplateVars;
+  twoWayContext?: TwoWayAudioContext;
+}
+
+/** Whether two sources differ (a changed address, credentials or two-way target). */
+function sameSource(a: CameraSource, b: CameraSource): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
  * CameraService wraps the HKSV streamingDelegate and exposes
  * HomeKit-compatible MJPEG streaming and snapshot functionality.
@@ -17,32 +32,30 @@ export type TwoWayAudioContext = {
 export class CameraService {
   private readonly context: IntercomContext;
   private readonly accessory: HomeKitAccessory;
-  private readonly base64auth: string;
-  private readonly streamUrl: string;
-  private readonly snapshotUrl?: string;
-  private readonly twoWayAudioTemplateVars?: TwoWayAudioTemplateVars;
-  private readonly twoWayAudioContext?: TwoWayAudioContext;
+  private source: CameraSource;
 
   private streamingDelegate!: streamingDelegate;
 
-  constructor(
-    context: IntercomContext,
-    accessory: HomeKitAccessory,
-    streamUrl: string,
-    snapshotUrl: string | undefined,
-    base64auth: string,
-    twoWayAudioTemplateVars?: TwoWayAudioTemplateVars,
-    twoWayAudioContext?: TwoWayAudioContext,
-  ) {
+  constructor(context: IntercomContext, accessory: HomeKitAccessory, source: CameraSource) {
     this.context = context;
     this.accessory = accessory;
-    this.streamUrl = streamUrl;
-    this.snapshotUrl = snapshotUrl;
-    this.base64auth = base64auth;
-    this.twoWayAudioTemplateVars = twoWayAudioTemplateVars;
-    this.twoWayAudioContext = twoWayAudioContext;
+    this.source = { ...source };
 
     this.setupService();
+  }
+
+  /**
+   * Points the camera at a new source (the intercom got a new address, say). Streams
+   * that run keep their source; the next one, and the HKSV prebuffer, take the new one.
+   * Returns whether anything changed.
+   */
+  public update(source: CameraSource): boolean {
+    if (sameSource(this.source, source)) {
+      return false;
+    }
+    this.source = { ...source };
+    this.streamingDelegate.updateSource(this.source);
+    return true;
   }
 
   /**
@@ -50,15 +63,7 @@ export class CameraService {
    * the controller with HomeKit.
    */
   private setupService(): void {
-    this.streamingDelegate = new streamingDelegate(
-      this.context,
-      this.streamUrl,
-      this.base64auth,
-      this.accessory.displayName,
-      this.snapshotUrl,
-      this.twoWayAudioTemplateVars,
-      this.twoWayAudioContext,
-    );
+    this.streamingDelegate = new streamingDelegate(this.context, this.source, this.accessory.displayName);
 
     this.accessory.configureController(this.streamingDelegate.controller);
   }
@@ -80,15 +85,15 @@ export class CameraService {
    *  - null if no snapshot URL or no Content-Length available
    */
   public async getSnapshotSize(): Promise<number | null> {
-    const url = this.snapshotUrl;
+    const url = this.source.snapshotUrl;
     if (!url) {
       return null; // e.g., Intercom V2
     }
 
     return new Promise((resolve) => {
       const headers: Record<string, string> = {};
-      if (this.base64auth) {
-        headers.Authorization = `Basic ${this.base64auth}`;
+      if (this.source.auth) {
+        headers.Authorization = `Basic ${this.source.auth}`;
       }
 
       const requestFn = url.startsWith('https://') ? httpsGet : httpGet;
