@@ -34,6 +34,9 @@ export function bindCharacteristics<H extends ControlHandle>(
     }
 
     const characteristic = service.getCharacteristic(ctor);
+    if (binding.props) {
+      characteristic.setProps(binding.props);
+    }
     characteristic.onGet(() => binding.get(handle));
 
     if (binding.set) {

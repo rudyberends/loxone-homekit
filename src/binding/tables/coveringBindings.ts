@@ -19,8 +19,10 @@ const clampPercent = (value: number): number => Math.max(0, Math.min(100, value)
 
 const jalousiePosition = (j: JalousieControl): number => clampPercent(100 - (j.position ?? 0) * 100);
 
-// shadePosition 0 (horizontal) … 1 (vertical) → HomeKit tilt −90 … 90.
-const jalousieTilt = (j: JalousieControl): number => Math.max(-90, Math.min(90, (j.slatsPosition ?? 0) * 180 - 90));
+// shadePosition 0 (slats horizontal, open) … 1 (vertical, closed) → HomeKit tilt 0 … 90°.
+// Loxone slats only turn one way, so the HAP default of −90 … 90 is narrowed to 0 … 90.
+const TILT_PROPS = { minValue: 0, maxValue: 90 };
+const jalousieTilt = (j: JalousieControl): number => Math.round(Math.max(0, Math.min(90, (j.slatsPosition ?? 0) * 90)));
 
 export function jalousieBindings(isBlinds: boolean): BindingTable<JalousieControl> {
   const rows: CharacteristicBinding<JalousieControl>[] = [
@@ -43,12 +45,13 @@ export function jalousieBindings(isBlinds: boolean): BindingTable<JalousieContro
   // tilt control whenever the characteristic exists, so add it only for blinds.
   if (isBlinds) {
     rows.push(
-      { char: 'CurrentHorizontalTiltAngle', get: jalousieTilt, subscribeTo: 'shadePosition' },
+      { char: 'CurrentHorizontalTiltAngle', get: jalousieTilt, subscribeTo: 'shadePosition', props: TILT_PROPS },
       {
         char: 'TargetHorizontalTiltAngle',
         get: jalousieTilt,
-        set: (j, value) => j.setSlats((Number(value) + 90) * 100 / 180),
+        set: (j, value) => j.setSlats(Math.max(0, Math.min(90, Number(value))) * 100 / 90),
         subscribeTo: 'shadePosition',
+        props: TILT_PROPS,
       },
     );
   }

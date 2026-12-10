@@ -1,4 +1,4 @@
-import type { CharacteristicValue } from 'hap-nodejs';
+import type { CharacteristicProps, CharacteristicValue } from 'hap-nodejs';
 import type { ControlHandle } from 'loxone-ts-client';
 
 /**
@@ -7,7 +7,7 @@ import type { ControlHandle } from 'loxone-ts-client';
  * {@link ./BindingEngine}'s engine needs; everything else (service creation,
  * subscription, command-error mapping) is generic.
  *
- * HAP-convention math (0..100, mired, −90..90 tilt, position reversal) lives in
+ * HAP-convention math (0..100, mired, 0..90 tilt, position reversal) lives in
  * `get`/`set` — never pushed into the library.
  */
 export interface CharacteristicBinding<H extends ControlHandle> {
@@ -22,6 +22,8 @@ export interface CharacteristicBinding<H extends ControlHandle> {
    * Omit for derived/write-only characteristics.
    */
   subscribeTo?: string | string[];
+  /** Narrows the characteristic's HAP props (e.g. a 0..90 tilt range) before it is bound. */
+  props?: Partial<CharacteristicProps>;
 }
 
 /** A per-service-kind table of characteristic bindings. */

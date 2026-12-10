@@ -238,11 +238,17 @@ test('jalousieBindings reverses position and exposes tilt only for blinds', asyn
   assert.deepEqual(posCalls, [25], 'HomeKit 75 → Loxone manualPosition 25 (reversed)');
 
   const tilt = row(blinds, 'TargetHorizontalTiltAngle');
-  assert.equal(tilt.get({ slatsPosition: 0 }), -90);
-  assert.equal(tilt.get({ slatsPosition: 1 }), 90);
+  assert.deepEqual(tilt.props, { minValue: 0, maxValue: 90 }, 'tilt is 0..90°, not −90..90°');
+  assert.deepEqual(row(blinds, 'CurrentHorizontalTiltAngle').props, { minValue: 0, maxValue: 90 });
+  assert.equal(tilt.get({ slatsPosition: 0 }), 0, 'horizontal slats → 0°');
+  assert.equal(tilt.get({ slatsPosition: 0.5 }), 45);
+  assert.equal(tilt.get({ slatsPosition: 1 }), 90, 'vertical slats → 90°');
   const tiltCalls = [];
-  await tilt.set({ setSlats: (n) => { tiltCalls.push(n); return Promise.resolve(); } }, 0);
-  assert.deepEqual(tiltCalls, [50], 'HomeKit 0° → Loxone slats 50%');
+  const slats = { setSlats: (n) => { tiltCalls.push(n); return Promise.resolve(); } };
+  await tilt.set(slats, 0);
+  await tilt.set(slats, 45);
+  await tilt.set(slats, 90);
+  assert.deepEqual(tiltCalls, [0, 50, 100], 'HomeKit 0/45/90° → Loxone slats 0/50/100%');
 });
 
 test('windowBindings maps position straight (not reversed) and sets via moveToPosition', async () => {
