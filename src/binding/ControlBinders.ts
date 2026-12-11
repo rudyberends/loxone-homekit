@@ -139,10 +139,10 @@ const presenceDetectorBinder: ControlBinder = (platform, handle) => {
 
 const jalousieBinder: ControlBinder = (platform, handle) => {
   const jalousie = handle as JalousieControl;
-  const isBlinds = jalousie.control.details['animation'] === 0;
+  const animation = jalousie.control.details['animation'];
   return [{
     kind: platform.Service.WindowCovering,
-    bindTo: (service) => bindCharacteristics(platform, service, jalousie, jalousieBindings(isBlinds)),
+    bindTo: (service) => bindCharacteristics(platform, service, jalousie, jalousieBindings(animation)),
   }];
 };
 

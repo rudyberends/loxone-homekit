@@ -217,8 +217,9 @@ test('resolveDigitalSensor maps Motion/Smoke/Leak aliases, else nothing', () => 
 const row = (table, char) => table.find((r) => r.char === char);
 
 test('jalousieBindings reverses position and exposes tilt only for blinds', async () => {
-  const curtain = jalousieBindings(false);
-  const blinds = jalousieBindings(true);
+  const curtain = jalousieBindings(2);
+  const blinds = jalousieBindings(0);
+  assert.deepEqual(jalousieBindings(1).map((r) => r.char), curtain.map((r) => r.char), 'shutters have no tilt');
   assert.deepEqual(curtain.map((r) => r.char), ['CurrentPosition', 'TargetPosition', 'PositionState', 'ObstructionDetected']);
   assert.equal(blinds.length, 6, 'blinds add two tilt rows');
   assert.ok(row(blinds, 'TargetHorizontalTiltAngle'));
@@ -249,6 +250,33 @@ test('jalousieBindings reverses position and exposes tilt only for blinds', asyn
   await tilt.set(slats, 45);
   await tilt.set(slats, 90);
   assert.deepEqual(tiltCalls, [0, 50, 100], 'HomeKit 0/45/90° → Loxone slats 0/50/100%');
+});
+
+test('jalousieBindings keeps an awning straight: retracted is closed, extending is opening', async () => {
+  const awning = jalousieBindings(6);
+  assert.deepEqual(awning.map((r) => r.char), ['CurrentPosition', 'TargetPosition', 'PositionState', 'ObstructionDetected'], 'no tilt');
+
+  const pos = row(awning, 'CurrentPosition');
+  assert.equal(pos.get({ position: 0 }), 0, 'Loxone retracted (0) → HomeKit closed (0)');
+  assert.equal(pos.get({ position: 1 }), 100, 'Loxone extended (1) → HomeKit open (100)');
+  assert.equal(pos.get({ position: 0.25 }), 25);
+  assert.equal(row(awning, 'TargetPosition').get({ position: 1 }), 100);
+
+  const state = row(awning, 'PositionState');
+  assert.equal(state.get({ isMovingDown: true }), 1, 'extending = INCREASING');
+  assert.equal(state.get({ isMovingUp: true }), 0, 'retracting = DECREASING');
+  assert.equal(state.get({}), 2, 'STOPPED');
+
+  const calls = [];
+  await row(awning, 'TargetPosition').set({ setPosition: (n) => { calls.push(n); return Promise.resolve(); } }, 75);
+  assert.deepEqual(calls, [75], 'HomeKit 75 → Loxone manualPosition 75 (not reversed)');
+
+  // Every other type stays reversed: up (0) is open.
+  for (const animation of [0, 1, 2, 4, 5, undefined]) {
+    const table = jalousieBindings(animation);
+    assert.equal(row(table, 'CurrentPosition').get({ position: 0 }), 100, `animation ${animation}: up is open`);
+    assert.equal(row(table, 'PositionState').get({ isMovingUp: true }), 1, `animation ${animation}: up is INCREASING`);
+  }
 });
 
 test('windowBindings maps position straight (not reversed) and sets via moveToPosition', async () => {

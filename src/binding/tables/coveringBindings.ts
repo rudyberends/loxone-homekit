@@ -15,35 +15,48 @@ const DOOR_STOPPED = 4;
 const clampPercent = (value: number): number => Math.max(0, Math.min(100, value));
 
 // --- Jalousie → WindowCovering ----------------------------------------------
-// Loxone position: 0 = up/open … 1 = down/closed. HomeKit: 0 = closed … 100 = open (REVERSED).
+// Loxone position: 0 = up … 1 = down. HomeKit: 0 = closed … 100 = open.
+// For blinds, shutters and curtains up is open, so the position is REVERSED.
+// An awning is the other way round: up is retracted (closed) and down is
+// extended (open), so its position is NOT reversed and moving down is opening.
 
-const jalousiePosition = (j: JalousieControl): number => clampPercent(100 - (j.position ?? 0) * 100);
+/** Loxone `details.animation` of a Jalousie. */
+const ANIMATION_BLINDS = 0;
+const ANIMATION_AWNING = 6;
 
 // shadePosition 0 (slats horizontal, open) … 1 (vertical, closed) → HomeKit tilt 0 … 90°.
 // Loxone slats only turn one way, so the HAP default of −90 … 90 is narrowed to 0 … 90.
 const TILT_PROPS = { minValue: 0, maxValue: 90 };
 const jalousieTilt = (j: JalousieControl): number => Math.round(Math.max(0, Math.min(90, (j.slatsPosition ?? 0) * 90)));
 
-export function jalousieBindings(isBlinds: boolean): BindingTable<JalousieControl> {
+export function jalousieBindings(animation: unknown): BindingTable<JalousieControl> {
+  const isAwning = animation === ANIMATION_AWNING;
+  const toHomeKit = (j: JalousieControl): number => {
+    const down = (j.position ?? 0) * 100;
+    return clampPercent(isAwning ? down : 100 - down);
+  };
+  const opening = (j: JalousieControl): boolean => (isAwning ? j.isMovingDown : j.isMovingUp) === true;
+  const closing = (j: JalousieControl): boolean => (isAwning ? j.isMovingUp : j.isMovingDown) === true;
+
   const rows: CharacteristicBinding<JalousieControl>[] = [
-    { char: 'CurrentPosition', get: jalousiePosition, subscribeTo: 'position' },
+    { char: 'CurrentPosition', get: toHomeKit, subscribeTo: 'position' },
     {
       char: 'TargetPosition',
-      get: jalousiePosition, // Loxone reports the live position; current == target
-      set: (j, value) => j.setPosition(100 - Number(value)),
+      get: toHomeKit, // Loxone reports the live position; current == target
+      set: (j, value) => j.setPosition(isAwning ? Number(value) : 100 - Number(value)),
       subscribeTo: 'position',
     },
     {
       char: 'PositionState',
-      get: (j) => (j.isMovingUp ? INCREASING : j.isMovingDown ? DECREASING : STOPPED),
+      get: (j) => (opening(j) ? INCREASING : closing(j) ? DECREASING : STOPPED),
       subscribeTo: ['up', 'down'],
     },
     { char: 'ObstructionDetected', get: () => false },
   ];
 
-  // Slat tilt only applies to blinds (details.animation === 0); HomeKit shows the
-  // tilt control whenever the characteristic exists, so add it only for blinds.
-  if (isBlinds) {
+  // Slat tilt only applies to blinds; HomeKit shows the tilt control whenever
+  // the characteristic exists, so add it only for blinds.
+  if (animation === ANIMATION_BLINDS) {
     rows.push(
       { char: 'CurrentHorizontalTiltAngle', get: jalousieTilt, subscribeTo: 'shadePosition', props: TILT_PROPS },
       {
