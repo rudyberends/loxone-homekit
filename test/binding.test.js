@@ -121,6 +121,39 @@ test('resolveSwitchService picks the HomeKit kind from declared metadata', () =>
     'alias match wins over category lights');
 });
 
+test('switch aliases match a whole word, also with umlauts, ß and regex characters', () => {
+  const Service = {
+    Switch: { UUID: 'switch' },
+    Outlet: { UUID: 'outlet' },
+    Lightbulb: { UUID: 'lightbulb' },
+    LockMechanism: { UUID: 'lock' },
+  };
+  const isLock = (name, Lock) =>
+    resolveSwitchService({ Service, config: { switchAlias: { Lock } } }, makeSwitch({ name }).handle).kind === Service.LockMechanism;
+
+  assert.ok(isLock('Freigabe Wohnungstür', 'Freigabe'), 'word at the start');
+  assert.ok(isLock('Freigabe Wohnungstür', 'wohnungstür'), 'word at the end, any case');
+  assert.ok(isLock('Freigabe Wohnungstür', 'Freigabe Wohnungstür'), 'several words');
+  assert.ok(isLock('Freigabe Wohnungstür', ' Wohnungstür '), 'alias is trimmed');
+  assert.ok(!isLock('Freigabe Wohnungstür', 'Tür'), 'part of a word does not match');
+  assert.ok(!isLock('Freigabe Wohnungstüren', 'Wohnungstür'), 'a word that goes on with letters does not match');
+
+  // `\b` sees ü and ß as word ends; a word that starts or ends with one still matches.
+  assert.ok(isLock('Schloß Haustür', 'Schloß'), 'alias ending in ß');
+  assert.ok(isLock('Übergang Garage', 'übergang'), 'alias starting with Ü, any case');
+  assert.ok(!isLock('Großschloß', 'schloß'), 'still whole words only');
+
+  // A decomposed umlaut (u + combining diaeresis) matches a composed one.
+  assert.ok(isLock('Freigabe Wohnungst\u00fcr', 'Wohnungstu\u0308r'), 'NFD alias, NFC name');
+  assert.ok(isLock('Freigabe Wohnungstu\u0308r', 'Wohnungst\u00fcr'), 'NFC alias, NFD name');
+
+  // The alias is literal text, not a pattern.
+  assert.ok(isLock('Tür (EG)', 'Tür (EG)'), 'parentheses are literal');
+  assert.ok(!isLock('Tür EG', 'Tür (EG)'), 'parentheses are not a group');
+  assert.ok(!isLock('Haustür', '.*'), 'no wildcards');
+  assert.ok(!isLock('Haustür', '   '), 'blank alias matches nothing');
+});
+
 test('resolveSwitchService returns the lock table for a lock and the on/off table otherwise', () => {
   const Service = {
     Switch: { UUID: 'switch' },

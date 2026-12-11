@@ -147,12 +147,18 @@ function matchesIcon(sw: SwitchControl, needle: string): boolean {
   );
 }
 
-// Switch aliases match on whole words (legacy Switch.determineSwitchType).
+// Switch aliases match on whole words (legacy Switch.determineSwitchType). A
+// word ends at anything that is not a letter, mark, digit or underscore in any
+// script, so `Schloß` and `Tür` count as words; `\b` only knows ASCII letters.
+// The alias is literal text, and both sides are NFC so a decomposed umlaut
+// (as macOS may type it) matches a composed one.
 function matchesAlias(name: string, alias?: string): boolean {
-  if (!alias) {
+  const word = alias?.trim().normalize('NFC');
+  if (!word) {
     return false;
   }
-  return new RegExp(`\\b${alias.toLowerCase()}\\b`, 'i').test(name);
+  const literal = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\p{L}\\p{M}\\p{N}_])${literal}(?![\\p{L}\\p{M}\\p{N}_])`, 'iu').test(name.normalize('NFC'));
 }
 
 // InfoOnly aliases use Loxone's `%` wildcard convention (legacy LoxoneAccessory.matchAlias).
