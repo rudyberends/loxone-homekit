@@ -29,7 +29,7 @@ const ANIMATION_AWNING = 6;
 const TILT_PROPS = { minValue: 0, maxValue: 90 };
 const jalousieTilt = (j: JalousieControl): number => Math.round(Math.max(0, Math.min(90, (j.slatsPosition ?? 0) * 90)));
 
-export function jalousieBindings(animation: unknown): BindingTable<JalousieControl> {
+export function jalousieBindings(animation: unknown, positionOnly = false): BindingTable<JalousieControl> {
   const isAwning = animation === ANIMATION_AWNING;
   const toHomeKit = (j: JalousieControl): number => {
     const down = (j.position ?? 0) * 100;
@@ -56,7 +56,7 @@ export function jalousieBindings(animation: unknown): BindingTable<JalousieContr
 
   // Slat tilt only applies to blinds; HomeKit shows the tilt control whenever
   // the characteristic exists, so add it only for blinds.
-  if (animation === ANIMATION_BLINDS) {
+  if (animation === ANIMATION_BLINDS && !positionOnly) {
     rows.push(
       { char: 'CurrentHorizontalTiltAngle', get: jalousieTilt, subscribeTo: 'shadePosition', props: TILT_PROPS },
       {

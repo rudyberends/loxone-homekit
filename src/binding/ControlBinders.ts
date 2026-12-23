@@ -140,9 +140,24 @@ const presenceDetectorBinder: ControlBinder = (platform, handle) => {
 const jalousieBinder: ControlBinder = (platform, handle) => {
   const jalousie = handle as JalousieControl;
   const animation = jalousie.control.details['animation'];
+  const overrides: unknown = platform.config.Advanced?.PositionOnlyJalousies;
+  const positionOnly = typeof overrides === 'string' && overrides.split(',')
+    .some((value) => value.trim() !== '' && value.trim().toLowerCase() === jalousie.uuid.toLowerCase());
   return [{
     kind: platform.Service.WindowCovering,
-    bindTo: (service) => bindCharacteristics(platform, service, jalousie, jalousieBindings(animation)),
+    bindTo: (service) => {
+      if (positionOnly) {
+        // A service restored from the Homebridge cache may still have the tilt pair.
+        const { CurrentHorizontalTiltAngle, TargetHorizontalTiltAngle } = platform.Characteristic;
+        for (const characteristic of [...service.characteristics]) {
+          if (characteristic.UUID === CurrentHorizontalTiltAngle.UUID ||
+              characteristic.UUID === TargetHorizontalTiltAngle.UUID) {
+            service.removeCharacteristic(characteristic);
+          }
+        }
+      }
+      return bindCharacteristics(platform, service, jalousie, jalousieBindings(animation, positionOnly));
+    },
   }];
 };
 
