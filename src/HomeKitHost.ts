@@ -36,6 +36,8 @@ export interface LoxoneHomeKitConfig {
   roomBridgeSecret?: string;
   /** Loxone control UUIDs left out of HomeKit one by one. */
   excludedControls?: string[];
+  /** Per Loxone control UUID: `tilt: false` leaves the slat tilt out, for a screen that Loxone has down as blinds. */
+  controls?: Record<string, { tilt?: boolean }>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   [key: string]: any;
 }

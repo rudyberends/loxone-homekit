@@ -10,6 +10,7 @@ import type { ExposedAccessory, HomeKitOverview, SkippedControl, SkipReason } fr
 import type { LoxoneHomeKit } from '../LoxoneHomeKit';
 import { sanitizeName } from '../AccessoryNameRegistry';
 import {
+  controlSettings,
   normalizeLoxoneConfig,
   validateLoxoneConnectionConfig,
   type LoxoneConnectionConfig,
@@ -41,6 +42,8 @@ export class LoxoneBindingCoordinator {
   private readonly disposers = new Map<string, Disposer>();
   /** Control types without a HomeKit mapping, logged once each (avoids per-rebuild spam). */
   private readonly loggedUnsupported = new Set<string>();
+  /** UUIDs in the `controls` setting that the Miniserver does not have, logged once each. */
+  private readonly loggedUnknown = new Set<string>();
   /** What the last rebuild exposed and left out (for the host's UI). */
   private exposed: ExposedAccessory[] = [];
   private skipped: SkippedControl[] = [];
@@ -241,6 +244,7 @@ export class LoxoneBindingCoordinator {
     }
     this.rebuilding = true;
     try {
+      this.warnUnknownControls(client);
       const filter = normalizeLoxoneConfig(this.platform.config);
       const seen = new Set<string>();
       let incomplete = false;
@@ -317,6 +321,17 @@ export class LoxoneBindingCoordinator {
       this.skipped = skipped;
     } finally {
       this.rebuilding = false;
+    }
+  }
+
+  /** A setting for a control that is not there does nothing: say so, it is likely a typo or a control since removed. */
+  private warnUnknownControls(client: LoxoneClient): void {
+    const known = new Set(client.items().map((handle) => handle.uuid));
+    for (const uuid of Object.keys(controlSettings(this.platform.config))) {
+      if (!known.has(uuid) && !this.loggedUnknown.has(uuid)) {
+        this.loggedUnknown.add(uuid);
+        this.platform.log.warn(`[BindingEngine] "controls" has a setting for "${uuid}", but the Miniserver has no such control`);
+      }
     }
   }
 

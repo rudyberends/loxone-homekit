@@ -32,6 +32,11 @@ export function normalizeLoxoneConfig(config: LoxoneHomeKitConfig): NormalizedLo
   };
 }
 
+/** Per-control settings from config (`{ "<uuid>": { tilt: false } }`). */
+export function controlSettings(config: LoxoneHomeKitConfig): NonNullable<LoxoneHomeKitConfig['controls']> {
+  return config.controls && typeof config.controls === 'object' ? config.controls : {};
+}
+
 export function validateLoxoneConnectionConfig(config: LoxoneConnectionConfig): string[] {
   const errors: string[] = [];
 

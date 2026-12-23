@@ -29,7 +29,8 @@ const ANIMATION_AWNING = 6;
 const TILT_PROPS = { minValue: 0, maxValue: 90 };
 const jalousieTilt = (j: JalousieControl): number => Math.round(Math.max(0, Math.min(90, (j.slatsPosition ?? 0) * 90)));
 
-export function jalousieBindings(animation: unknown, positionOnly = false): BindingTable<JalousieControl> {
+/** `slats: false` leaves the tilt out of a blind: a screen that Loxone has down as one. */
+export function jalousieBindings(animation: unknown, slats = true): BindingTable<JalousieControl> {
   const isAwning = animation === ANIMATION_AWNING;
   const toHomeKit = (j: JalousieControl): number => {
     const down = (j.position ?? 0) * 100;
@@ -56,7 +57,7 @@ export function jalousieBindings(animation: unknown, positionOnly = false): Bind
 
   // Slat tilt only applies to blinds; HomeKit shows the tilt control whenever
   // the characteristic exists, so add it only for blinds.
-  if (animation === ANIMATION_BLINDS && !positionOnly) {
+  if (animation === ANIMATION_BLINDS && slats) {
     rows.push(
       { char: 'CurrentHorizontalTiltAngle', get: jalousieTilt, subscribeTo: 'shadePosition', props: TILT_PROPS },
       {

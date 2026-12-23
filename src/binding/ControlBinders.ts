@@ -24,6 +24,7 @@ import type {
   WindowControl,
   WindowMonitorControl,
 } from 'loxone-ts-client';
+import { controlSettings } from '../LoxoneConfig';
 import type { LoxoneHomeKit } from '../LoxoneHomeKit';
 import { bindCharacteristics } from './BindingEngine';
 import { bindColorPicker } from './binders/colorBinder';
@@ -139,27 +140,27 @@ const presenceDetectorBinder: ControlBinder = (platform, handle) => {
 
 const jalousieBinder: ControlBinder = (platform, handle) => {
   const jalousie = handle as JalousieControl;
-  const animation = jalousie.control.details['animation'];
-  const overrides: unknown = platform.config.Advanced?.PositionOnlyJalousies;
-  const positionOnly = typeof overrides === 'string' && overrides.split(',')
-    .some((value) => value.trim() !== '' && value.trim().toLowerCase() === jalousie.uuid.toLowerCase());
+  const slats = controlSettings(platform.config)[jalousie.uuid]?.tilt !== false;
+  const table = jalousieBindings(jalousie.control.details['animation'], slats);
   return [{
     kind: platform.Service.WindowCovering,
     bindTo: (service) => {
-      if (positionOnly) {
-        // A service restored from the Homebridge cache may still have the tilt pair.
-        const { CurrentHorizontalTiltAngle, TargetHorizontalTiltAngle } = platform.Characteristic;
-        for (const characteristic of [...service.characteristics]) {
-          if (characteristic.UUID === CurrentHorizontalTiltAngle.UUID ||
-              characteristic.UUID === TargetHorizontalTiltAngle.UUID) {
-            service.removeCharacteristic(characteristic);
-          }
-        }
+      if (!table.some((binding) => binding.char === 'TargetHorizontalTiltAngle')) {
+        removeTilt(platform, service);
       }
-      return bindCharacteristics(platform, service, jalousie, jalousieBindings(animation, positionOnly));
+      return bindCharacteristics(platform, service, jalousie, table);
     },
   }];
 };
+
+/** Takes the tilt off a service that had it before: restored from the host's cache, or bound as a blind until now. */
+function removeTilt(platform: LoxoneHomeKit, service: Service): void {
+  const { CurrentHorizontalTiltAngle, TargetHorizontalTiltAngle } = platform.Characteristic;
+  const tilt = [CurrentHorizontalTiltAngle.UUID, TargetHorizontalTiltAngle.UUID];
+  service.characteristics
+    .filter((characteristic) => tilt.includes(characteristic.UUID))
+    .forEach((characteristic) => service.removeCharacteristic(characteristic));
+}
 
 const windowBinder: ControlBinder = (platform, handle) => {
   const window = handle as WindowControl;
